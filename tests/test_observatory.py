@@ -87,9 +87,47 @@ class Receiver(unittest.TestCase):
             h.add(11, 3, 4.0)
             h.add(8, 3, 1.0)
             self.assertEqual(h.choose([13, 11, 8], 3), 11)
-            self.assertEqual(h.choose([13, 11, 8], 4), 13)     # another hour: untried again
             h2 = hfdl_receiver.BandHistory(os.path.join(d, "bh.json"))
             self.assertEqual(h2.get(11, 3), 4.0)
+        finally:
+            shutil.rmtree(d)
+
+    def test_band_history_borrows_nearby_hours_and_retries(self):
+        d = tempfile.mkdtemp()
+        try:
+            h = hfdl_receiver.BandHistory(os.path.join(d, "bh.json"))
+            t = 1796600000
+            h.add(6, 3, 11.9, now=t)
+            h.add(8, 3, 3.5, now=t)
+            h.add(10, 3, 0.1, now=t)
+            # the next hours borrow hour 3: stay on 6, no tour of 8 and 10
+            self.assertEqual(h.choose([6, 8, 10], 4, now=t + 3600), 6)
+            self.assertEqual(h.reason, "best, from nearby hours")
+            self.assertEqual(h.choose([6, 8, 10], 6, now=t + 3600), 6)
+            h.add(10, 22, 0.5, now=t)
+            self.assertAlmostEqual(h.estimate(10, 0), 0.5)      # across midnight: 22 is 2 h from 0, 3 is 3 h
+            # more than NEAR hours away: nothing to borrow, so try each band
+            self.assertIsNone(h.estimate(6, 7))
+            self.assertEqual(h.choose([6, 8, 10], 7, now=t + 3600), 6)
+            self.assertEqual(h.reason, "not tried near this hour")
+            # two scored hours equally near: their mean
+            h.add(6, 5, 2.1, now=t)
+            self.assertAlmostEqual(h.estimate(6, 4), 7.0)
+            # 6 is dwelt on all along; 8 and 10 come due after RETRY, the longest first
+            later = t + hfdl_receiver.RETRY
+            h.add(6, 4, 5.0, now=later)
+            h.v["tried"]["10"] = t - 60
+            self.assertEqual(h.choose([6, 8, 10], 4, now=later), 10)
+            self.assertTrue(h.reason.startswith("not tried for"), h.reason)
+            h.add(10, 4, 0.2, now=later)
+            self.assertEqual(h.choose([6, 8, 10], 4, now=later), 8)
+            h.add(8, 4, 1.0, now=later)
+            self.assertEqual(h.choose([6, 8, 10], 4, now=later), 6)
+            # an old history without "tried" times: nothing falls due at once
+            with open(os.path.join(d, "old.json"), "w") as f:
+                json.dump({"6": {"3": 11.9}, "8": {"3": 3.5}}, f)
+            old = hfdl_receiver.BandHistory(os.path.join(d, "old.json"))
+            self.assertEqual(old.choose([6, 8], 3), 6)
         finally:
             shutil.rmtree(d)
 

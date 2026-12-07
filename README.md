@@ -76,9 +76,12 @@ so a band that is open gives frames within minutes whatever the traffic. The
 receiver keeps PDUs per minute by band and UTC hour of day in
 `archive/band-history.json`. After each dwell (`--dwell`, default 15 minutes),
 it moves to the band with the best average for the current hour; if that is
-the band it is on, dumphfdl keeps running into the next dwell. A band
-not yet tried at that hour goes first, so each band is tried once per hour of
-the day before the averages take over. `--bands` limits the choice; at a site
+the band it is on, dumphfdl keeps running into the next dwell. An hour with
+no score yet borrows the average of the nearest scored hours (up to 3 hours
+away), so a band that has been poor all evening is not toured again each new
+hour; a band with no score within 3 hours goes first. Any band not dwelt on
+for 3 hours gets one dwell, so a band that opens, such as 8 or 10 MHz after
+dawn, is found. `--bands` limits the choice; at a site
 with local noise below 11 MHz, `--bands 21,17,13,11` stops it spending time
 there.
 

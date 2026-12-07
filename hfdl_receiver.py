@@ -26,9 +26,12 @@ how the Observatory can tell "the band was closed" from "we weren't there".
 Band choice (--band auto): the receiver keeps, for each band and UTC hour,
 an average of PDUs per minute (archive/band-history.json). At the end of
 each dwell it records the dwell's rate and moves to the band with the best
-average for the current hour; a band never tried at this hour counts as
-best, so every band is tried once per hour of the day before the averages
-take over. The cost of a wrong guess is one dwell.
+average for the current hour. An hour without a score borrows one from the
+nearest hours that have one (up to NEAR hours away), so a band that has been
+poor all evening isn't tried again just because the hour changed; a band with
+no score near this hour goes first. A band not dwelt on for RETRY hours gets
+one dwell, so a band that opens (8 or 10 MHz after dawn) is found. The cost
+of a wrong guess is one dwell.
 """
 
 import argparse
@@ -51,6 +54,8 @@ RATE = 768000
 DEFAULT_AUTO_BANDS = [21, 17, 13, 11, 10, 8, 6, 5]
 HEARTBEAT = 60          # s between "receiver" lines in the archive
 EWMA = 0.3              # weight of a new dwell in a band's average
+NEAR = 3                # hours either side an unscored hour may borrow from
+RETRY = 3 * 3600        # s without a dwell after which a band is tried again
 
 
 def log(*a):
@@ -158,35 +163,66 @@ class Udp:
 
 
 class BandHistory:
-    """PDUs per minute by band and UTC hour, kept across restarts."""
+    """PDUs per minute by band and UTC hour, kept across restarts:
+    {"6": {"3": 11.9, ...}, ..., "tried": {"6": unix time of its last dwell}}."""
 
     def __init__(self, path):
         self.path = path
         self.v = {}
+        self.reason = ""
         try:
             with open(path) as f:
                 self.v = json.load(f)
         except (OSError, ValueError):
             pass
+        # bands scored before "tried" was kept count as just tried
+        tried = self.v.setdefault("tried", {})
+        for b in self.v:
+            if b != "tried" and b not in tried:
+                tried[b] = int(time.time())
 
     def get(self, band, hour):
         return self.v.get(str(band), {}).get(str(hour))
 
-    def add(self, band, hour, rate):
+    def estimate(self, band, hour):
+        """This hour's average, else the mean of the nearest scored hours
+        within NEAR; None when there is none."""
+        if self.get(band, hour) is not None:
+            return self.get(band, hour)
+        for d in range(1, NEAR + 1):
+            near = [v for v in (self.get(band, (hour - d) % 24), self.get(band, (hour + d) % 24)) if v is not None]
+            if near:
+                return sum(near) / len(near)
+        return None
+
+    def add(self, band, hour, rate, now=None):
         h = self.v.setdefault(str(band), {})
         old = h.get(str(hour))
         h[str(hour)] = round(rate if old is None else (1 - EWMA) * old + EWMA * rate, 3)
+        self.v.setdefault("tried", {})[str(band)] = int(now or time.time())
         tmp = self.path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(self.v, f, indent=1, sort_keys=True)
         os.replace(tmp, self.path)
 
-    def choose(self, bands, hour):
-        """The untried band first (in the given order), else the best average."""
+    def choose(self, bands, hour, now=None):
+        """A band with no score near this hour first (in the given order); then
+        one not dwelt on for RETRY (the longest first); else the best estimate.
+        self.reason says which."""
+        now = now or time.time()
         for b in bands:
-            if self.get(b, hour) is None:
+            if self.estimate(b, hour) is None:
+                self.reason = "not tried near this hour"
                 return b
-        return max(bands, key=lambda b: self.get(b, hour))
+        tried = self.v.get("tried", {})
+        due = [b for b in bands if now - tried.get(str(b), now) >= RETRY]
+        if due:
+            b = min(due, key=lambda b: tried[str(b)])
+            self.reason = "not tried for %.0f h" % ((now - tried[str(b)]) / 3600)
+            return b
+        b = max(bands, key=lambda b: self.estimate(b, hour))
+        self.reason = "best" if self.get(b, hour) is not None else "best, from nearby hours"
+        return b
 
 
 class Receiver:
@@ -398,8 +434,9 @@ class Receiver:
             rate = n / (secs / 60)
             self.history.add(band, hour, rate)
             nxt = self.history.choose(bands, time.gmtime().tm_hour)
-            log("band %s: %d PDUs in %.0f min (%.2f/min); %s"
-                % (band, n, secs / 60, rate, "staying" if nxt == band else "next: band %s" % nxt))
+            log("band %s: %d PDUs in %.0f min (%.2f/min); %s (%s)"
+                % (band, n, secs / 60, rate, "staying" if nxt == band else "next: band %s" % nxt,
+                   self.history.reason))
             return nxt
         if a.band == "auto":
             bands = [int(b) for b in a.bands.split(",")] if a.bands else DEFAULT_AUTO_BANDS

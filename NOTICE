@@ -1,0 +1,17 @@
+hfdl-observatory
+Copyright (c) 2026 Mike Brown
+GPL-3.0-or-later (see LICENSE)
+
+Third-party material:
+
+- Tomasz Lemiech: dumphfdl (https://github.com/szpajder/dumphfdl), GPL-3.0.
+  Not included: hfdl_receiver.py runs it as a separate program and archives its
+  JSON output. data/systable.conf is dumphfdl's HFDL system table (version 52),
+  as distributed with dumphfdl.
+- Natural Earth (naturalearthdata.com), public domain: data/outlines.json, the
+  map outlines and place names, as built for vdl2-observatory by its
+  data/build_outlines.py.
+- The page style, the server's layout and the rollup's incremental design follow
+  vdl2-observatory (Mike Brown, GPL-3.0-or-later).
+- tests/data/sample.jsonl is dumphfdl output from the author's own reception
+  (hfdl-tools captures, 2026-08-23/24).

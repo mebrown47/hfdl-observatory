@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+# A stand-in for dumphfdl in the receiver's tests: one PDU every 0.1 s when
+# centred on 13 MHz, every 1 s elsewhere, until stopped.
+import json, sys, time
+if "--version" in sys.argv:
+    print("dumphfdl 9.9.9-test (libacars 2.2.1)")
+    sys.exit(0)
+c = float(sys.argv[sys.argv.index("--centerfreq") + 1])
+gap = 0.1 if 13000 < c < 14000 else 1.0
+while True:
+    t = time.time()
+    print(json.dumps({"hfdl": {"t": {"sec": int(t), "usec": 0}, "freq": int(c * 1000),
+                               "spdu": {"err": False, "src": {"type": "Ground station", "id": 4}}}}), flush=True)
+    time.sleep(gap)

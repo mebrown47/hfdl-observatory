@@ -1,0 +1,5 @@
+archive/
+observatory/observatory.db*
+__pycache__/
+*.pyc
+VERSION

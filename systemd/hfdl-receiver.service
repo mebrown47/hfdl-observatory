@@ -1,0 +1,15 @@
+# hfdl-receiver as a systemd user service: an Airspy HF+ through dumphfdl into
+# the archive. Station options go in ~/.config/hfdl-observatory.env (see
+# hfdl-observatory.env.example). install.sh fills in @DIR@.
+[Unit]
+Description=hfdl-receiver: HFDL on the Airspy HF+
+After=network-online.target
+
+[Service]
+EnvironmentFile=-%h/.config/hfdl-observatory.env
+ExecStart=/usr/bin/python3 @DIR@/hfdl_receiver.py --archive @DIR@/archive $HFDL_ARGS
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

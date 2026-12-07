@@ -1,0 +1,9 @@
+[Unit]
+Description=HFDL Observatory rollup every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target

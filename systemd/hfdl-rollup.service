@@ -1,0 +1,6 @@
+[Unit]
+Description=HFDL Observatory: fold the archive into the database
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 @DIR@/observatory/rollup.py --archive @DIR@/archive --db @DIR@/observatory/observatory.db

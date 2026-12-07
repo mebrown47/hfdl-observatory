@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Mike Brown
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""
+Tests for the band plan, the rollup and the page data, on real dumphfdl
+output: tests/data/sample.jsonl is three captures from hfdl-tools (13 MHz at
+22:37Z and 23:28Z, 11 MHz at 01:02Z, 2026-08-23/24, Riverhead), as dumphfdl 1.7.0
+wrote them with --output-mpdus --output-corrupted-pdus.
+
+    python3 -m unittest discover -s tests
+"""
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "observatory"))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import api  # noqa: E402
+import rollup  # noqa: E402
+import systable  # noqa: E402
+import hfdl_receiver  # noqa: E402
+
+SAMPLE = os.path.join(HERE, "data", "sample.jsonl")
+
+
+class BandPlan(unittest.TestCase):
+    def setUp(self):
+        self.t = systable.parse()
+
+    def test_table(self):
+        self.assertEqual(self.t["version"], 52)
+        self.assertEqual(len(self.t["stations"]), 16)
+        rh = self.t["stations"][4]
+        self.assertEqual(rh["name"], "Riverhead, New York")
+        self.assertIn(13276.0, rh["freqs"])
+        self.assertAlmostEqual(rh["lat"], 40.881922)
+
+    def test_every_frequency_in_some_band(self):
+        covered = set()
+        for b in systable.CENTRES:
+            covered |= set(systable.plan(self.t, b)[1])
+        self.assertEqual(covered, set(systable.all_freqs(self.t)))
+
+    def test_channels_clear_of_centre_and_spur(self):
+        for b in systable.CENTRES:
+            c, chans = systable.plan(self.t, b)
+            for f in chans:
+                lo = f + systable.SIGNAL_OFFSET - systable.SIGNAL_HALF - c
+                hi = f + systable.SIGNAL_OFFSET + systable.SIGNAL_HALF - c
+                self.assertFalse(lo < systable.CENTRE_GUARD and hi > -systable.CENTRE_GUARD, (b, f))
+                self.assertFalse(lo < systable.SPUR[1] and hi > systable.SPUR[0], (b, f))
+                self.assertLess(abs(f - c), 384)
+
+    def test_13mhz_keeps_13312(self):
+        # hfdl.sh's 13308.5 put 13312 (Molokai, Bahrain, Guam) on the HF+ spur
+        c, chans = systable.plan(self.t, 13)
+        self.assertIn(13312.0, chans)
+        self.assertIn(13276.0, chans)
+
+    def test_given_centre(self):
+        c, chans = systable.plan(self.t, 8, 8901.0, half_width=192 * 0.86)
+        self.assertEqual(c, 8901.0)
+        self.assertIn(8912.0, chans)
+
+
+class Receiver(unittest.TestCase):
+    def test_dumphfdl_version(self):
+        fake = os.path.join(HERE, "fake", "dumphfdl")
+        self.assertEqual(hfdl_receiver.dumphfdl_version(fake), "9.9.9-test (libacars 2.2.1)")
+        self.assertEqual(hfdl_receiver.dumphfdl_version("/nonexistent/dumphfdl"), "unknown")
+
+    def test_band_history_tries_each_band_then_the_best(self):
+        d = tempfile.mkdtemp()
+        try:
+            h = hfdl_receiver.BandHistory(os.path.join(d, "bh.json"))
+            self.assertEqual(h.choose([13, 11, 8], 3), 13)
+            h.add(13, 3, 0.5)
+            self.assertEqual(h.choose([13, 11, 8], 3), 11)
+            h.add(11, 3, 4.0)
+            h.add(8, 3, 1.0)
+            self.assertEqual(h.choose([13, 11, 8], 3), 11)
+            self.assertEqual(h.choose([13, 11, 8], 4), 13)     # another hour: untried again
+            h2 = hfdl_receiver.BandHistory(os.path.join(d, "bh.json"))
+            self.assertEqual(h2.get(11, 3), 4.0)
+        finally:
+            shutil.rmtree(d)
+
+
+class AutoBands(unittest.TestCase):
+    def test_stays_on_a_band_without_restarting(self):
+        """Try 13 then 11 (both untried), back to 13 (the better), then stay:
+        three starts of the decoder in five dwells, not five."""
+        d = tempfile.mkdtemp()
+        try:
+            fake = os.path.join(HERE, "fake", "dumphfdl")
+            proc = subprocess.Popen([sys.executable, os.path.join(HERE, "..", "hfdl_receiver.py"), "--band", "auto",
+                                     "--bands", "13,11", "--dwell", "0.05", "--archive", d, "--dumphfdl", fake,
+                                     "--source-cmd", "sleep 60"], stderr=subprocess.PIPE, text=True)
+            time.sleep(16.5)
+            proc.terminate()
+            err = proc.communicate(timeout=20)[1]
+            starts = []
+            for name in os.listdir(d):
+                if name.startswith("hfdl-"):
+                    with open(os.path.join(d, name)) as f:
+                        starts += [json.loads(l)["receiver"]["band"] for l in f
+                                   if '"receiver"' in l and '"start"' in l]
+            self.assertEqual(starts, [13, 11, 13], err)
+            self.assertGreaterEqual(err.count("staying"), 1, err)
+            with open(os.path.join(d, "receiver.json")) as f:
+                self.assertEqual(json.load(f)["dumphfdl_version"], "9.9.9-test (libacars 2.2.1)")
+        finally:
+            shutil.rmtree(d)
+
+    def test_status_on_a_quiet_band(self):
+        """receiver.json is written when a band starts, not only when a PDU comes."""
+        d = tempfile.mkdtemp()
+        try:
+            quiet = os.path.join(d, "dumphfdl")
+            with open(quiet, "w") as f:
+                f.write("#!/bin/sh\n[ \"$1\" = --version ] && { echo 'dumphfdl 1.0'; exit 0; }\nexec sleep 60\n")
+            os.chmod(quiet, 0o755)
+            arch = os.path.join(d, "archive")
+            proc = subprocess.Popen([sys.executable, os.path.join(HERE, "..", "hfdl_receiver.py"), "--band", "6",
+                                     "--archive", arch, "--dumphfdl", quiet, "--source-cmd", "sleep 60"],
+                                    stderr=subprocess.PIPE, text=True)
+            p = os.path.join(arch, "receiver.json")
+            for _ in range(50):
+                if os.path.exists(p):
+                    break
+                time.sleep(0.1)
+            proc.terminate()
+            err = proc.communicate(timeout=20)[1]
+            with open(p) as f:
+                st = json.load(f)
+            self.assertEqual((st["band"], st["pdus_band"], st["dumphfdl_version"]), (6, 0, "1.0"), err)
+        finally:
+            shutil.rmtree(d)
+
+
+class Rollup(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        cls.arch = os.path.join(cls.dir, "archive")
+        os.makedirs(cls.arch)
+        shutil.copy(SAMPLE, os.path.join(cls.arch, "capture.jsonl"))
+        # receiver lines: listened to 13276 for 10 minutes on either side of an hour
+        with open(os.path.join(cls.arch, "hfdl-20260823.jsonl"), "w") as f:
+            t0 = 1787526000 - 600
+            for i in range(21):
+                ev = "start" if i == 0 else "stop" if i == 20 else "heartbeat"
+                f.write(json.dumps({"receiver": {"t": t0 + 60 * i, "event": ev, "band": 13, "channels": [13276.0]}}) + "\n")
+        cls.db = os.path.join(cls.dir, "obs.db")
+        cls.n = rollup.rollup(cls.arch, cls.db)
+        cls.con = sqlite3.connect(cls.db)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.con.close()
+        shutil.rmtree(cls.dir)
+
+    def q(self, sql, *a):
+        return self.con.execute(sql, a).fetchall()
+
+    def test_counts(self):
+        with open(SAMPLE) as f:
+            lines = f.readlines()
+        self.assertEqual(self.n, len(lines))
+        pdus, errs = self.q("SELECT SUM(pdus), SUM(errs) FROM hourly")[0]
+        # good MPDU headers are skipped, not counted
+        good_mpdus = sum(1 for l in lines if '"mpdu":{"err":false' in l)
+        self.assertEqual(pdus, len(lines) - good_mpdus)
+        self.assertGreater(errs, 0)
+
+    def test_rerun_reads_nothing(self):
+        self.assertEqual(rollup.rollup(self.arch, self.db), 0)
+
+    def test_squitters_and_network(self):
+        with open(SAMPLE) as f:
+            n = sum(1 for l in f if '"spdu":{"err":false' in l)
+        self.assertEqual(self.q("SELECT SUM(spdus) FROM gs_heard WHERE gs=4")[0][0], n)
+        # Riverhead's squitters list other stations' frequencies
+        rows = dict(self.q("SELECT gs, freqs FROM net_seen"))
+        self.assertIn(4, rows)
+        self.assertIn(13276.0, json.loads(rows[4]))
+        self.assertGreater(len(rows), 3)
+
+    def test_identity_from_logon(self):
+        # 13 MHz: CX0876 B-LXQ, an ACARS message with its registration
+        r = self.q("SELECT reg, flt, dir, lbl FROM messages WHERE reg='B-LXQ'")
+        self.assertEqual(r[0][:3], ("B-LXQ", "CX0876", "DL"))
+        self.assertGreater(self.q("SELECT COUNT(*) FROM ac_ids")[0][0], 0)
+
+    def test_positions(self):
+        src = dict(self.q("SELECT src, COUNT(*) FROM positions GROUP BY src"))
+        self.assertGreater(src.get("perf", 0), 0)
+        self.assertGreater(src.get("freqdata", 0), 0)
+        # Volaris 5504's position report, N21306W091291 (the cross-check in hfdl-tools' README)
+        r = self.q("SELECT lat, lon FROM positions WHERE src='acars'")
+        self.assertTrue(any(abs(la - 21.51) < 0.01 and abs(lo + 91.485) < 0.01 for la, lo in r), r)
+
+    def test_aircraft_view(self):
+        heard, total = self.q("SELECT SUM(heard), COUNT(*) FROM ac_heard")[0]
+        self.assertGreater(total, heard)
+        self.assertGreater(heard, 0)
+
+    def test_listen(self):
+        rows = self.q("SELECT hour, freq, secs FROM listen ORDER BY hour")
+        self.assertEqual([(r[0], r[1]) for r in rows], [(1787522400, 13276.0), (1787526000, 13276.0)])
+        self.assertEqual([r[2] for r in rows], [600, 600])
+
+    def test_page_data(self):
+        t = systable.parse()
+        st = {"lat": 29.94, "lon": -89.96}
+        o = api.overview(self.db, self.arch, t, 24 * 3650, st)
+        rh = next(s for s in o["stations"] if s["id"] == 4)
+        self.assertTrue(rh["heard"])
+        self.assertGreater(rh["km"], 1500)
+        p = api.propagation(self.db, t, 3650, None, st)
+        row = next(r for r in p["rows"] if r["gs"] == 4 and r["freq"] == 13276.0)
+        # 600 s in each of two hours: both count as listened (the threshold is 120 s)
+        self.assertEqual(sum(row["listened"]), 2)
+        n = api.network(self.db, t, 24 * 30)
+        self.assertEqual(len(n["stations"]), 16)
+        m = api.messages(self.db, t, {"ac": ["lxq"]})
+        self.assertEqual(m["total"], 1)
+        self.assertIn("B-LXQ", api.messages_csv(self.db, t, {"ac": ["B-LXQ"]}))
+        f = api.flights(self.db, t, 72, st)
+        self.assertIsInstance(f["aircraft"], list)
+
+
+class TextPosition(unittest.TestCase):
+    def test_forms(self):
+        self.assertEqual(rollup.text_position("/POS N21306W091291/ALT", "80"), (21.51, -91.485))
+        self.assertIsNone(rollup.text_position("WX N21306W091291", "C1"))
+        self.assertIsNone(rollup.text_position("POS N21996W091291", "H1"))
+
+
+if __name__ == "__main__":
+    unittest.main()

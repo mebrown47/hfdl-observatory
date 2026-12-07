@@ -1,0 +1,158 @@
+# hfdl-observatory
+
+An HFDL receiver with its own dashboard, in the family of vdl2-observatory,
+inmarsat-observatory and iridium-observatory. HFDL (ARINC 635) is the aircraft
+HF data link: 16 ground stations worldwide, 2.9 to 22 MHz, carrying ACARS,
+position reports and logons, mostly from aircraft over oceans and remote land.
+
+Two parts, joined by an archive of JSON lines:
+
+```
+Airspy HF+ ─ airspyhf_rx ─ dumphfdl ─ hfdl_receiver.py ─┬─ archive/hfdl-YYYYMMDD.jsonl ─ rollup.py ─ observatory.db ─ server.py :8897
+                                                        ├─ UDP: dumphfdl JSON to acarshub, aggregators
+                                                        └─ archive/receiver.json (the receiver's state, for the live panel)
+```
+
+**The decoder is dumphfdl** (Tomasz Lemiech, GPL-3.0), run as its own program.
+There is no clean-room HFDL decoder yet (VDL2 has one, the MIT decoder in
+vdl2-observatory). This project is GPL-3.0 like its siblings. Nothing in the
+dashboard depends on dumphfdl beyond its JSON, so a clean-room decoder that
+writes the same JSON can replace it later.
+
+## Quick start
+
+With dumphfdl and the Airspy HF+ tools installed and the HF+ plugged in:
+
+```bash
+./install.sh            # checks, runs the tests, installs three systemd user services
+```
+
+| Service | What it is |
+| --- | --- |
+| `hfdl-receiver` | the receiver: HF+ → dumphfdl → archive, with band choice |
+| `hfdl-rollup.timer` | folds the archive into the database every minute |
+| `hfdl-observatory` | the dashboard on port 8897 |
+
+Settings are in `~/.config/hfdl-observatory.env` (`HFDL_ARGS`, `OBSERVATORY_ARGS`);
+after an edit, `systemctl --user restart hfdl-receiver` (or `hfdl-observatory`).
+Logs: `journalctl --user -u hfdl-receiver -f`. `./install.sh --uninstall` removes
+the services and keeps the archive, database and settings.
+
+The dashboard has no login. It only reads, but it shows what your receiver hears.
+Put it behind a proxy with a login before opening port 8897 to the internet.
+
+Port 8897: the other observatories use 8888 to 8896 (iridium 8890, VDL2 8891).
+
+## By hand
+
+```bash
+python3 hfdl_receiver.py --list-bands                 # the band plan from the system table
+python3 hfdl_receiver.py --band auto                  # choose bands by experience (below)
+python3 hfdl_receiver.py --band 13 --udp 127.0.0.1:5556 --station-id XX-HFDL
+python3 hfdl_receiver.py --iq-file cap.cs16 --format ci16 --rate 192000 --centre 8901
+
+python3 observatory/rollup.py -v                      # archive/ -> observatory/observatory.db
+python3 observatory/server.py --station 29.94,-89.96  # http://HOST:8897/
+```
+
+A capture made with dumphfdl alone (`--output decoded:json:file:path=X.jsonl`)
+can be copied into `archive/`; the rollup reads every `*.jsonl` there. Captures
+made with `--output-mpdus` work too: a good MPDU is only a header for the LPDUs
+that follow, so it is skipped, and a failed one counts as a CRC failure.
+
+## The receiver
+
+**Band plan.** The channels are not a fixed list: for each band they are every
+system-table frequency inside a 768 kS/s window, and the centre is chosen to
+keep each signal (USB, 1.44 kHz above the assigned frequency) clear of the
+centre bin (LO leakage) and of the HF+'s internal spur 4.0 to 5.5 kHz above centre
+(measured in hfdl-tools). All 105 frequencies in system table v52 fall in one of 12
+bands. hfdl-tools' hand-picked centres put 13312 (Molokai, Bahrain, Guam) and
+10060 on the spur and 5583, 5589 and 6619 on the centre bin; the derived plan
+keeps them all.
+
+**Choosing a band** (`--band auto`). HFDL ground stations squitter every 32 s,
+so a band that is open gives frames within minutes whatever the traffic. The
+receiver keeps PDUs per minute by band and UTC hour of day in
+`archive/band-history.json`. After each dwell (`--dwell`, default 15 minutes),
+it moves to the band with the best average for the current hour; if that is
+the band it is on, dumphfdl keeps running into the next dwell. A band
+not yet tried at that hour goes first, so each band is tried once per hour of
+the day before the averages take over. `--bands` limits the choice; at a site
+with local noise below 11 MHz, `--bands 21,17,13,11` stops it spending time
+there.
+
+**What it writes.** dumphfdl's JSON, unchanged, one PDU per line. The
+receiver adds its own `{"receiver": ...}` lines when it starts and stops a
+band and every minute: which channels it was listening to, and when. That is
+how the dashboard tells "the station wasn't heard" from "we weren't
+listening".
+
+**Other radios.** `--source-cmd` takes any command that writes IQ to stdout,
+with `{freq_mhz}`, `{freq_khz}`, `{freq_hz}` and `{rate}` filled in; give
+`--rate` and `--format` to match. dumphfdl takes any rate and resamples.
+
+## The dashboard
+
+Python 3 standard library only, no external assets, so it runs on a headless
+receiver with no internet. The map is Natural Earth's (from vdl2-observatory's
+`data/outlines.json`), drawn equirectangular. When the frame crosses the date
+line (the Pacific stations), the map is drawn across it.
+
+- **Overview** (`/`): totals; the receiver's band, channels and the squitters
+  heard on it; PDUs per hour by band; a world map of the ground stations
+  (heard here, on the air, or neither) with great-circle paths from the
+  receiver to each station heard and from each aircraft position to its
+  station; per-station and per-channel tables (CRC failures, SNR percentiles,
+  bit rates, hours listened); and a live feed read straight from the archive.
+- **Propagation** (`/propagation`): for each ground-station frequency, the
+  share of listened hours in which it was heard, by UTC hour of day, over 1 to 90
+  days. Below that, the aircraft's view: an aircraft logging on reports which
+  station frequencies it listens to and which it hears, from its own
+  position, so the map shows where each frequency was heard over the whole
+  network, not only at this receiver.
+- **Network** (`/network`): every squitter lists the frequencies in use at its
+  own station and several others, so one receiver sees the network's state.
+  It shows assigned frequencies (system table) against those on the air, and a
+  timeline of changes.
+- **Flights** (`/flights`): aircraft heard, with the positions they reported
+  (performance data, logons, ADS-C, ACARS position reports), tracks and
+  logon/logoff events.
+- **Messages** (`/messages`): ACARS search by aircraft, text, label, direction,
+  station and time, with media advisories and decoded applications summarized,
+  and CSV download.
+
+**Aircraft identity.** On HFDL an aircraft has a small id per ground station.
+A logon confirm pairs that id with the ICAO address, and the rollup keeps the
+pairing for 6 hours, so later traffic under the id is attributed to the
+aircraft.
+
+**The receiver's position** (`--station LAT,LON`) draws its paths and the
+distances to stations. With none given, the dashboard asks iridium-observatory
+on the same machine (port 8890) for its position, as vdl2-observatory does.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+They cover the band plan, band choice, the rollup and every page's data. They run
+on `tests/data/sample.jsonl`: three real captures from hfdl-tools, including
+the Volaris 5504 position report whose route and position cross-check.
+
+## Files
+
+| | |
+| --- | --- |
+| `hfdl_receiver.py` | the receiver |
+| `observatory/systable.py` | the system table and band plan |
+| `observatory/rollup.py` | archive → database |
+| `observatory/api.py` | each page's data |
+| `observatory/ui.py`, `views.py` | the pages |
+| `observatory/server.py` | the HTTP server |
+| `data/systable.conf` | dumphfdl's system table, v52 |
+| `data/outlines.json` | Natural Earth map outlines |
+| `systemd/`, `install.sh` | services |
+
+See NOTICE for third-party material.

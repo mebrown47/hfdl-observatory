@@ -1,0 +1,11 @@
+[Unit]
+Description=HFDL Observatory dashboard on :8897
+
+[Service]
+EnvironmentFile=-%h/.config/hfdl-observatory.env
+ExecStart=/usr/bin/python3 @DIR@/observatory/server.py --db @DIR@/observatory/observatory.db --archive @DIR@/archive --port 8897 $OBSERVATORY_ARGS
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

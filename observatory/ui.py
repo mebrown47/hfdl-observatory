@@ -230,6 +230,33 @@ function gcPath(m,a,b,n){
     d2+="L"+m.X(lo).toFixed(1)+" "+m.Y(pts[i][0]).toFixed(1);}
   return d2;
 }
+// Solar day/night grayline terminator at UTC epoch seconds `tSec`.
+function drawGrayline(m,tSec){
+  const dt=new Date((tSec||Date.now()/1000)*1000);
+  const start=Date.UTC(dt.getUTCFullYear(),0,1);
+  const doy=(dt-start)/86400000+1;
+  const g=2*Math.PI*(doy-1)/365.2422;
+  const decl=0.006918-0.399912*Math.cos(g)+0.070257*Math.sin(g)-0.006758*Math.cos(2*g)+0.000907*Math.sin(2*g);
+  const eqMin=229.18*(0.000075+0.001868*Math.cos(g)-0.032077*Math.sin(g)-0.014615*Math.cos(2*g)-0.040849*Math.sin(2*g));
+  const utcMin=dt.getUTCHours()*60+dt.getUTCMinutes()+dt.getUTCSeconds()/60;
+  const subLon=180-(utcMin+eqMin)/4;
+  const td=Math.tan(decl),nightPole=decl>=0?-88:88;
+  const grp=el("g",{"clip-path":"url(#clip"+(m.s.parentNode.id||"m")+")","pointer-events":"none"});
+  for(const sh of [-360,0,360]){
+    let pts=[],line="";
+    for(let lo=-180;lo<=180;lo+=4){
+      const ha=(lo-subLon)*Math.PI/180;
+      const lat=Math.abs(td)<1e-4?(Math.cos(ha)>=0?88:-88):Math.atan(-Math.cos(ha)/td)*180/Math.PI;
+      const x=m.X(lo+sh),y=m.Y(Math.max(-88,Math.min(88,lat)));
+      pts.push([x,y]);line+=(lo===-180?"M":"L")+x.toFixed(1)+" "+y.toFixed(1);
+    }
+    const yPole=m.Y(nightPole);
+    const poly=line+"L"+pts[pts.length-1][0].toFixed(1)+" "+yPole.toFixed(1)+"L"+pts[0][0].toFixed(1)+" "+yPole.toFixed(1)+"Z";
+    grp.appendChild(el("path",{d:poly,fill:"#05070c","fill-opacity":.32,stroke:"none"}));
+    grp.appendChild(el("path",{d:line,fill:"none",stroke:"#e3b341","stroke-opacity":.45,"stroke-width":1.1,"stroke-dasharray":"4 3"}));
+  }
+  m.s.appendChild(grp);
+}
 """
 
 

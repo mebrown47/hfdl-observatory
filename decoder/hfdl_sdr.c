@@ -1,0 +1,425 @@
+/*
+ * hfdl_sdr.c - IQ input sources: libairspyhf, SoapySDR (RSP1A/RSP1/etc.), and file/stdin
+ *
+ * Copyright (c) 2026 Mike Brown
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "hfdl_sdr.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <ctype.h>
+#include <math.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef HAVE_AIRSPYHF
+#include <airspyhf.h>
+#endif
+
+#ifdef HAVE_SOAPYSDR
+#include <SoapySDR/Device.h>
+#include <SoapySDR/Formats.h>
+#include <SoapySDR/Errors.h>
+#endif
+
+static double now_utc_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+#ifdef HAVE_AIRSPYHF
+typedef struct {
+    hfdl_iq_cb_t cb;
+    void *user_ctx;
+    double sample_rate;
+    volatile int *stop_flag;
+} airspy_ctx_t;
+
+static int airspy_rx_cb(airspyhf_transfer_t *transfer) {
+    airspy_ctx_t *ctx = (airspy_ctx_t *)transfer->ctx;
+    if (*ctx->stop_flag) return 1;
+    if (transfer->sample_count > 0 && transfer->samples) {
+        double t_end = now_utc_sec();
+        double t_start = t_end - (double)transfer->sample_count / ctx->sample_rate;
+        ctx->cb((const float complex *)transfer->samples,
+                (size_t)transfer->sample_count, t_start, ctx->user_ctx);
+    }
+    return (*ctx->stop_flag) ? 1 : 0;
+}
+
+static int run_airspyhf(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
+                        hfdl_iq_cb_t cb, void *user_ctx) {
+    airspyhf_device_t *dev = NULL;
+    int r;
+    if (cfg->has_serial) {
+        r = airspyhf_open_sn(&dev, cfg->serial);
+    } else {
+        r = airspyhf_open(&dev);
+    }
+    if (r != AIRSPYHF_SUCCESS || !dev) {
+        fprintf(stderr, "hfdl-rx: airspyhf_open() failed (%d)\n", r);
+        return 1;
+    }
+
+    r = airspyhf_set_samplerate(dev, (uint32_t)cfg->sample_rate);
+    if (r != AIRSPYHF_SUCCESS) {
+        fprintf(stderr, "hfdl-rx: airspyhf_set_samplerate(%.0f) failed (%d)\n", cfg->sample_rate, r);
+        airspyhf_close(dev);
+        return 1;
+    }
+
+    r = airspyhf_set_freq_double(dev, cfg->centre_hz);
+    if (r != AIRSPYHF_SUCCESS) {
+        r = airspyhf_set_freq(dev, (uint32_t)cfg->centre_hz);
+    }
+    if (r != AIRSPYHF_SUCCESS) {
+        fprintf(stderr, "hfdl-rx: airspyhf_set_freq(%.1f) failed (%d)\n", cfg->centre_hz, r);
+        airspyhf_close(dev);
+        return 1;
+    }
+
+    airspyhf_set_lib_dsp(dev, 1);
+    airspyhf_set_hf_lna(dev, cfg->lna ? 1 : 0);
+    if (cfg->agc >= 0) {
+        airspyhf_set_hf_agc(dev, cfg->agc ? 1 : 0);
+    } else {
+        airspyhf_set_hf_agc(dev, 1);
+    }
+    if (cfg->att >= 0 && cfg->att <= 8) {
+        airspyhf_set_hf_agc(dev, 0);
+        airspyhf_set_hf_att(dev, (uint8_t)cfg->att);
+    }
+
+    airspy_ctx_t actx = {
+        .cb = cb,
+        .user_ctx = user_ctx,
+        .sample_rate = cfg->sample_rate,
+        .stop_flag = stop_flag
+    };
+
+    r = airspyhf_start(dev, airspy_rx_cb, &actx);
+    if (r != AIRSPYHF_SUCCESS) {
+        fprintf(stderr, "hfdl-rx: airspyhf_start() failed (%d)\n", r);
+        airspyhf_close(dev);
+        return 1;
+    }
+
+    while (!*stop_flag && airspyhf_is_streaming(dev)) {
+        struct timespec sl = { 0, 50000000L }; /* 50 ms */
+        nanosleep(&sl, NULL);
+    }
+
+    airspyhf_stop(dev);
+    airspyhf_close(dev);
+    return 0;
+}
+#endif /* HAVE_AIRSPYHF */
+
+#ifdef HAVE_SOAPYSDR
+static char *trim_inplace(char *s) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    size_t n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
+    return s;
+}
+
+static void apply_soapy_kv(SoapySDRDevice *dev, const char *spec, bool is_gain, bool verbose) {
+    if (!spec || !*spec) return;
+    char *copy = strdup(spec);
+    if (!copy) return;
+    char *p = copy;
+    while (p && *p) {
+        char *comma = strchr(p, ',');
+        if (comma) *comma = '\0';
+        char *eq = strchr(p, '=');
+        if (eq) {
+            *eq = '\0';
+            char *k = trim_inplace(p);
+            char *v = trim_inplace(eq + 1);
+            if (*k && *v) {
+                if (is_gain) {
+                    double gv = strtod(v, NULL);
+                    if (SoapySDRDevice_setGainElement(dev, SOAPY_SDR_RX, 0, k, gv) != 0) {
+                        fprintf(stderr, "hfdl-rx: soapysdr setGainElement(%s=%.1f) warning: %s\n",
+                                k, gv, SoapySDRDevice_lastError());
+                    } else if (verbose) {
+                        fprintf(stderr, "[hfdl-rx] soapysdr gain %s=%.1f\n", k, gv);
+                    }
+                } else {
+                    if (SoapySDRDevice_writeSetting(dev, k, v) != 0) {
+                        fprintf(stderr, "hfdl-rx: soapysdr writeSetting(%s=%s) warning: %s\n",
+                                k, v, SoapySDRDevice_lastError());
+                    } else if (verbose) {
+                        fprintf(stderr, "[hfdl-rx] soapysdr setting %s=%s\n", k, v);
+                    }
+                }
+            }
+        }
+        p = comma ? (comma + 1) : NULL;
+    }
+    free(copy);
+}
+
+static bool spec_mentions_ifgr(const char *spec) {
+    if (!spec) return false;
+    return (strstr(spec, "IFGR") != NULL || strstr(spec, "ifgr") != NULL);
+}
+
+static int run_soapysdr(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
+                        hfdl_iq_cb_t cb, void *user_ctx) {
+    SoapySDRDevice *dev = SoapySDRDevice_makeStrArgs(cfg->soapy_args ? cfg->soapy_args : "");
+    if (!dev) {
+        fprintf(stderr, "hfdl-rx: SoapySDRDevice_makeStrArgs(\"%s\") failed: %s\n",
+                cfg->soapy_args ? cfg->soapy_args : "", SoapySDRDevice_lastError());
+        return 1;
+    }
+
+    /* Apply device settings (e.g. rfnotch_ctrl=true, dabnotch_ctrl=true on RSP1A) */
+    apply_soapy_kv(dev, cfg->soapy_settings, false, cfg->verbose);
+
+    if (cfg->antenna && *cfg->antenna) {
+        if (SoapySDRDevice_setAntenna(dev, SOAPY_SDR_RX, 0, cfg->antenna) != 0) {
+            fprintf(stderr, "hfdl-rx: soapysdr setAntenna(%s) warning: %s\n",
+                    cfg->antenna, SoapySDRDevice_lastError());
+        }
+    }
+
+    if (SoapySDRDevice_setSampleRate(dev, SOAPY_SDR_RX, 0, cfg->sample_rate) != 0) {
+        fprintf(stderr, "hfdl-rx: soapysdr setSampleRate(%.0f) failed: %s\n",
+                cfg->sample_rate, SoapySDRDevice_lastError());
+        SoapySDRDevice_unmake(dev);
+        return 1;
+    }
+    double actual_rate = SoapySDRDevice_getSampleRate(dev, SOAPY_SDR_RX, 0);
+    if (actual_rate <= 0.0) actual_rate = cfg->sample_rate;
+    if (fabs(actual_rate - cfg->sample_rate) > 10.0) {
+        fprintf(stderr, "hfdl-rx: warning: requested sample rate %.0f Hz, device set %.0f Hz\n",
+                cfg->sample_rate, actual_rate);
+    }
+
+    if (cfg->bandwidth_hz > 0.0) {
+        if (SoapySDRDevice_setBandwidth(dev, SOAPY_SDR_RX, 0, cfg->bandwidth_hz) != 0) {
+            fprintf(stderr, "hfdl-rx: soapysdr setBandwidth(%.0f) warning: %s\n",
+                    cfg->bandwidth_hz, SoapySDRDevice_lastError());
+        }
+    }
+
+    if (SoapySDRDevice_setFrequency(dev, SOAPY_SDR_RX, 0, cfg->centre_hz, NULL) != 0) {
+        fprintf(stderr, "hfdl-rx: soapysdr setFrequency(%.1f) failed: %s\n",
+                cfg->centre_hz, SoapySDRDevice_lastError());
+        SoapySDRDevice_unmake(dev);
+        return 1;
+    }
+
+    if (cfg->ppm != 0.0) {
+        SoapySDRDevice_setFrequencyComponent(dev, SOAPY_SDR_RX, 0, "CORR", cfg->ppm, NULL);
+    }
+
+    /*
+     * Gain / AGC ordering matters on SoapySDRPlay3 (RSP1A):
+     *   - IF AGC is enabled by default on RSP1A and blocks manual IFGR changes.
+     *   - If the user sets explicit --agc, honor it; else disable AGC only when
+     *     manual overall gain or manual IFGR was requested, otherwise enable AGC
+     *     when supported (allowing manual RFGR alongside IF AGC on RSP1A).
+     */
+    if (SoapySDRDevice_hasGainMode(dev, SOAPY_SDR_RX, 0)) {
+        bool want_agc;
+        if (cfg->agc >= 0) {
+            want_agc = (cfg->agc != 0);
+        } else if (cfg->has_gain || spec_mentions_ifgr(cfg->gain_elements)) {
+            want_agc = false;
+        } else {
+            want_agc = true;
+        }
+        SoapySDRDevice_setGainMode(dev, SOAPY_SDR_RX, 0, want_agc);
+    }
+
+    if (cfg->has_gain) {
+        if (SoapySDRDevice_setGain(dev, SOAPY_SDR_RX, 0, cfg->gain_db) != 0) {
+            fprintf(stderr, "hfdl-rx: soapysdr setGain(%.1f) warning: %s\n",
+                    cfg->gain_db, SoapySDRDevice_lastError());
+        }
+    }
+    apply_soapy_kv(dev, cfg->gain_elements, true, cfg->verbose);
+
+    if (cfg->verbose) {
+        char *drv = SoapySDRDevice_getDriverKey(dev);
+        char *hw  = SoapySDRDevice_getHardwareKey(dev);
+        fprintf(stderr, "[hfdl-rx] soapysdr driver=%s hw=%s freq=%.1f Hz rate=%.0f Hz bw=%.0f Hz agc=%d\n",
+                drv ? drv : "?", hw ? hw : "?",
+                SoapySDRDevice_getFrequency(dev, SOAPY_SDR_RX, 0),
+                actual_rate,
+                SoapySDRDevice_getBandwidth(dev, SOAPY_SDR_RX, 0),
+                SoapySDRDevice_hasGainMode(dev, SOAPY_SDR_RX, 0) ? (int)SoapySDRDevice_getGainMode(dev, SOAPY_SDR_RX, 0) : -1);
+        free(drv);
+        free(hw);
+    }
+
+    SoapySDRKwargs sargs;
+    memset(&sargs, 0, sizeof(sargs));
+    size_t chan = 0;
+    SoapySDRStream *rx = SoapySDRDevice_setupStream(dev, SOAPY_SDR_RX, SOAPY_SDR_CF32, &chan, 1, &sargs);
+    if (!rx) {
+        fprintf(stderr, "hfdl-rx: soapysdr setupStream failed: %s\n", SoapySDRDevice_lastError());
+        SoapySDRDevice_unmake(dev);
+        return 1;
+    }
+
+    if (SoapySDRDevice_activateStream(dev, rx, 0, 0, 0) != 0) {
+        fprintf(stderr, "hfdl-rx: soapysdr activateStream failed: %s\n", SoapySDRDevice_lastError());
+        SoapySDRDevice_closeStream(dev, rx);
+        SoapySDRDevice_unmake(dev);
+        return 1;
+    }
+
+    /*
+     * Cap reads to 4096 samples with generous tail padding:
+     * SoapyMiri (RSP1/MSi2500) segfaults on reads >= 16384 or tight buffers,
+     * while 4096 works smoothly for both SoapyMiri and SoapySDRPlay3 (RSP1A).
+     */
+    const size_t chunk = 4096;
+    float complex *buf = malloc((chunk + 65536) * sizeof(float complex));
+    if (!buf) {
+        SoapySDRDevice_deactivateStream(dev, rx, 0, 0);
+        SoapySDRDevice_closeStream(dev, rx);
+        SoapySDRDevice_unmake(dev);
+        return 1;
+    }
+
+    /* Discard ~0.25 s so tuner PLL and AGC settle */
+    size_t skip = (size_t)(actual_rate * 0.25);
+    int consec_errs = 0;
+    while (!*stop_flag && skip > 0) {
+        void *buffs[] = { buf };
+        int flags = 0;
+        long long time_ns = 0;
+        size_t want = (skip < chunk) ? skip : chunk;
+        int r = SoapySDRDevice_readStream(dev, rx, buffs, want, &flags, &time_ns, 250000);
+        if (r > 0) {
+            skip = ((size_t)r >= skip) ? 0 : (skip - (size_t)r);
+            consec_errs = 0;
+        } else if (r == SOAPY_SDR_TIMEOUT || r == SOAPY_SDR_OVERFLOW) {
+            continue;
+        } else if (++consec_errs > 20) {
+            break;
+        }
+    }
+
+    int ret = 0;
+    consec_errs = 0;
+    while (!*stop_flag) {
+        void *buffs[] = { buf };
+        int flags = 0;
+        long long time_ns = 0;
+        int r = SoapySDRDevice_readStream(dev, rx, buffs, chunk, &flags, &time_ns, 250000);
+        if (r > 0) {
+            double t_end = now_utc_sec();
+            double t_start = t_end - (double)r / actual_rate;
+            cb(buf, (size_t)r, t_start, user_ctx);
+            consec_errs = 0;
+        } else if (r == SOAPY_SDR_TIMEOUT || r == SOAPY_SDR_OVERFLOW) {
+            continue;
+        } else {
+            if (++consec_errs > 25) {
+                fprintf(stderr, "hfdl-rx: soapysdr readStream fatal error %d (%s)\n",
+                        r, SoapySDR_errToStr(r));
+                ret = 1;
+                break;
+            }
+        }
+    }
+
+    free(buf);
+    SoapySDRDevice_deactivateStream(dev, rx, 0, 0);
+    SoapySDRDevice_closeStream(dev, rx);
+    SoapySDRDevice_unmake(dev);
+    return ret;
+}
+#endif /* HAVE_SOAPYSDR */
+
+static int run_file(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
+                    hfdl_iq_cb_t cb, void *user_ctx) {
+    FILE *fp = stdin;
+    bool close_fp = false;
+    bool is_stdin = (!cfg->iq_file || strcmp(cfg->iq_file, "-") == 0);
+    if (!is_stdin) {
+        fp = fopen(cfg->iq_file, "rb");
+        if (!fp) {
+            fprintf(stderr, "hfdl-rx: cannot open IQ file: %s\n", cfg->iq_file);
+            return 1;
+        }
+        close_fp = true;
+    }
+
+    const size_t chunk = 16384;
+    size_t elem_bytes = (cfg->fmt == HFDL_FMT_CF32) ? 8 : (cfg->fmt == HFDL_FMT_CS16 ? 4 : 2);
+    uint8_t *raw = malloc(chunk * elem_bytes);
+    float complex *iq = malloc(chunk * sizeof(float complex));
+    if (!raw || !iq) {
+        free(raw); free(iq);
+        if (close_fp) fclose(fp);
+        return 1;
+    }
+
+    double t_file_start = now_utc_sec();
+    uint64_t sample_idx = 0;
+
+    while (!*stop_flag) {
+        size_t got = fread(raw, elem_bytes, chunk, fp);
+        if (got == 0) break;
+
+        if (cfg->fmt == HFDL_FMT_CF32) {
+            memcpy(iq, raw, got * sizeof(float complex));
+        } else if (cfg->fmt == HFDL_FMT_CS16) {
+            const int16_t *s16 = (const int16_t *)raw;
+            const float inv = 1.0f / 32768.0f;
+            for (size_t i = 0; i < got; i++) {
+                iq[i] = ((float)s16[2 * i] * inv) + ((float)s16[2 * i + 1] * inv) * I;
+            }
+        } else {
+            const float inv = 1.0f / 127.5f;
+            for (size_t i = 0; i < got; i++) {
+                float re = ((float)raw[2 * i] - 127.5f) * inv;
+                float im = ((float)raw[2 * i + 1] - 127.5f) * inv;
+                iq[i] = re + im * I;
+            }
+        }
+
+        double t_start = is_stdin
+            ? (now_utc_sec() - (double)got / cfg->sample_rate)
+            : (t_file_start + (double)sample_idx / cfg->sample_rate);
+        cb(iq, got, t_start, user_ctx);
+        sample_idx += got;
+    }
+
+    free(raw);
+    free(iq);
+    if (close_fp) fclose(fp);
+    return 0;
+}
+
+int hfdl_sdr_run(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
+                 hfdl_iq_cb_t cb, void *user_ctx) {
+    if (cfg->soapy_args && *cfg->soapy_args) {
+#ifdef HAVE_SOAPYSDR
+        return run_soapysdr(cfg, stop_flag, cb, user_ctx);
+#else
+        fprintf(stderr, "hfdl-rx: built without SoapySDR support (install libsoapysdr-dev and rebuild)\n");
+        return 1;
+#endif
+    }
+    if (cfg->use_airspyhf) {
+#ifdef HAVE_AIRSPYHF
+        return run_airspyhf(cfg, stop_flag, cb, user_ctx);
+#else
+        fprintf(stderr, "hfdl-rx: built without libairspyhf support (install libairspyhf-dev and rebuild)\n");
+        return 1;
+#endif
+    }
+    return run_file(cfg, stop_flag, cb, user_ctx);
+}

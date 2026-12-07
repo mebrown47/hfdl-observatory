@@ -86,6 +86,14 @@ def receiver_status(archive):
     return s
 
 
+def band_history(archive):
+    try:
+        with open(os.path.join(archive, "band-history.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 def _who(p, table):
     if not p:
         return "?"
@@ -189,8 +197,20 @@ def overview(db, archive, table, hours, station):
         pos = q("SELECT p.key, p.flight, p.lat, p.lon, p.gs, p.t, p.src, a.reg FROM positions p "
                 "LEFT JOIN aircraft a ON a.key = p.key WHERE p.t >= ? ORDER BY p.t", t0)
         last_rollup = q("SELECT value FROM meta WHERE key='rollup'")
+        try:
+            noise_rows = q("SELECT freq, SUM(noise_sum)/SUM(noise_n) FROM channel_noise "
+                           "WHERE hour >= ? AND noise_n > 0 GROUP BY freq", t0)
+        except sqlite3.OperationalError:
+            noise_rows = []
+        try:
+            skew_rows = q("SELECT gs, SUM(skew_sum)/SUM(skew_n), SUM(skew_n) FROM skew_stats "
+                          "WHERE hour >= ? AND skew_n > 0 GROUP BY gs", t0)
+        except sqlite3.OperationalError:
+            skew_rows = []
     finally:
         con.close()
+    noise_by_f = {r[0]: round(r[1], 1) for r in noise_rows}
+    skew_by_gs = {r[0]: round(r[1], 2) for r in skew_rows}
 
     series, chans = {}, {}
     tot = dict(pdus=0, errs=0, spdus=0, up=0, down=0, acars=0, pos=0, logons=0)
@@ -214,7 +234,8 @@ def overview(db, archive, table, hours, station):
         c = chans.get(f) or {}
         p = pctl(bins.get(f, {}))
         channels.append(dict(c, freq=f, band=systable.band_of(f), listen_h=round((listen.get(f) or 0) / 3600, 1),
-                             snr_p10=p[0], snr_p50=p[1], snr_p90=p[2], gs=owners.get(f, [])))
+                             snr_p10=p[0], snr_p50=p[1], snr_p90=p[2], noise_dbfs=noise_by_f.get(f),
+                             gs=owners.get(f, [])))
     stations = gs_list(table, station)
     by = {}
     for gs, f, sp, up, best, last in heard:
@@ -226,6 +247,8 @@ def overview(db, archive, table, hours, station):
         e["freqs"].append(f)
     for s in stations:
         s["heard"] = by.get(s["id"])
+        if s["heard"] and s["id"] in skew_by_gs:
+            s["heard"]["skew_hz"] = skew_by_gs[s["id"]]
         s["net"] = net.get(s["id"])
     # newest position per aircraft, and its recent track
     latest = {}
@@ -233,16 +256,21 @@ def overview(db, archive, table, hours, station):
         latest[key or "%s,%s" % (la, lo)] = {"key": key, "flight": flight, "reg": reg, "lat": round(la, 3),
                                               "lon": round(lo, 3), "gs": gs, "t": t, "src": src}
     rows = [{"hour": h, "bands": series[h]} for h in sorted(series)]
+    avail = []
+    for b in sorted(systable.CENTRES):
+        c, ch = systable.plan(table, b)
+        if ch:
+            avail.append({"band": b, "centre": c, "n_ch": len(ch)})
     return {"now": now, "hours": hours, "station": station, "totals": tot, "aircraft": n_ac,
             "gs_heard": len(by), "series": rows, "channels": channels, "stations": stations,
             "positions": sorted(latest.values(), key=lambda x: -x["t"])[:600],
-            "receiver": receiver_status(archive), "live": live(archive, table),
+            "receiver": receiver_status(archive), "available_bands": avail, "live": live(archive, table),
             "rollup": int(last_rollup[0][0]) if last_rollup else None,
             "systable_version": table["version"]}
 
 
 # ------------------------------------------------------------ propagation
-def propagation(db, table, days, band, station):
+def propagation(db, table, days, band, station, archive=None):
     """For each ground-station frequency: in which UTC hours of the day this
     receiver heard it, against the hours it listened to it."""
     days = clamp_int(days, 1, 400, 7)
@@ -301,7 +329,8 @@ def propagation(db, table, days, band, station):
         aview.setdefault("%s/%g" % (gs, f), []).append([round(la, 2), round(lo, 2), h])
     return {"now": now, "days": days, "band": band, "rows": out, "stations": list(st.values()),
             "station": station, "listen_known": bool(listen), "aircraft_view": aview,
-            "bands": systable.bands_with_channels(table)}
+            "bands": systable.bands_with_channels(table),
+            "band_history": band_history(archive) if archive else None}
 
 
 # ------------------------------------------------------------ network

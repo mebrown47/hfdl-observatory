@@ -77,6 +77,103 @@ class Receiver(unittest.TestCase):
         self.assertEqual(hfdl_receiver.dumphfdl_version(fake), "9.9.9-test (libacars 2.2.1)")
         self.assertEqual(hfdl_receiver.dumphfdl_version("/nonexistent/dumphfdl"), "unknown")
 
+    def test_clean_room_decoder_found(self):
+        path, env = hfdl_receiver.find_decoder("")
+        self.assertIsNotNone(path)
+        self.assertTrue(os.path.basename(path) == "hfdl-rx", path)
+        ver = hfdl_receiver.decoder_version(path, env)
+        self.assertIn("0.2.0", ver)
+        self.assertTrue(hfdl_receiver.is_clean_room(path, ver))
+
+    def test_soapysdr_command_generation(self):
+        d = tempfile.mkdtemp()
+        try:
+            class Args:
+                band = "13"
+                bands = ""
+                dwell = 15
+                probe_mins = 2.5
+                centre = None
+                channels = ""
+                archive = d
+                udp = []
+                station_id = "BEN-RSP1A"
+                system_table = os.path.abspath(systable.DEFAULT_PATH)
+                decoder = ""
+                dumphfdl = ""
+                serial = ""
+                lna = False
+                agc = "on"
+                attenuation = None
+                soapysdr = "driver=sdrplay"
+                gain = None
+                gain_elements = "RFGR=0"
+                bandwidth = 1536000.0
+                antenna = ""
+                soapy_settings = "rfnotch_ctrl=true,dabnotch_ctrl=true"
+                ppm = None
+                source_cmd = ""
+                iq_file = ""
+                rate = 2000000
+                format = "cf32"
+                debug = False
+                verbose = False
+            r = hfdl_receiver.Receiver(Args())
+            src, cmd = r.command(13297.0, [13276.0, 13312.0])
+            self.assertIsNone(src)
+            self.assertIn("--soapysdr", cmd)
+            self.assertIn("driver=sdrplay", cmd)
+            self.assertIn("2000000", cmd)
+            self.assertIn("--gain-elements", cmd)
+            self.assertIn("RFGR=0", cmd)
+            self.assertIn("--soapy-settings", cmd)
+            self.assertIn("rfnotch_ctrl=true,dabnotch_ctrl=true", cmd)
+            self.assertEqual(r.status["source"], "soapysdr (driver=sdrplay)")
+        finally:
+            shutil.rmtree(d)
+
+    def test_auto_detect_sdr(self):
+        v = "0.2.0 (libacars 2.2.1, airspyhf, soapysdr)"
+        hf = hfdl_receiver.detect_sdr(v, usb_ids={"03eb:800c"})
+        self.assertEqual((hf["kind"], hf["rate"]), ("airspyhf", 768000))
+        rsp1a = hfdl_receiver.detect_sdr(v, usb_ids={"1df7:3000"})
+        self.assertEqual((rsp1a["kind"], rsp1a["soapysdr"], rsp1a["rate"]), ("soapysdr", "driver=sdrplay", 2000000))
+        self.assertEqual(rsp1a["gain_elements"], "RFGR=0")
+        rsp1 = hfdl_receiver.detect_sdr(v, usb_ids={"1df7:2500"})
+        self.assertEqual((rsp1["kind"], rsp1["soapysdr"], rsp1["gain"]), ("soapysdr", "driver=miri", 8.0))
+        # Soapy-only build (no libairspyhf, e.g. RSP1A-only machine) defaults to sdrplay
+        soapy_only = hfdl_receiver.detect_sdr("0.2.0 (libacars 2.2.1, soapysdr)", usb_ids=set())
+        self.assertEqual((soapy_only["kind"], soapy_only["soapysdr"]), ("soapysdr", "driver=sdrplay"))
+
+    def test_band_history_prefers_squitter_active_bands(self):
+        d = tempfile.mkdtemp()
+        try:
+            h = hfdl_receiver.BandHistory(os.path.join(d, "bh.json"))
+            self.assertEqual(h.choose([21, 17, 13, 8, 6], 11, active_bands=[8, 6]), 8)
+            self.assertIn("active", h.reason)
+        finally:
+            shutil.rmtree(d)
+
+    def test_band_history_rotates_when_all_zero(self):
+        """When every band scored 0 near this hour, rotate least-recently-tried instead of spinning on bands[0]."""
+        d = tempfile.mkdtemp()
+        try:
+            h = hfdl_receiver.BandHistory(os.path.join(d, "bh.json"))
+            t = 1796650000
+            h.add(17, 13, 0.0, now=t)
+            h.add(13, 13, 0.0, now=t + 150)
+            h.add(10, 13, 0.0, now=t + 300)
+            # 17 was tried oldest -> try 17, then 13, then 10 (no spinning on 17)
+            self.assertEqual(h.choose([17, 13, 10], 13, now=t + 450), 17)
+            h.add(17, 13, 0.0, now=t + 600)
+            self.assertEqual(h.choose([17, 13, 10], 13, now=t + 600), 13)
+            self.assertIn("least recent", h.reason)
+            # If squitters report 10 is active, prefer 10 over older quiet bands
+            self.assertEqual(h.choose([17, 13, 10], 13, now=t + 600, active_bands=[10]), 10)
+            self.assertIn("active", h.reason)
+        finally:
+            shutil.rmtree(d)
+
     def test_band_history_tries_each_band_then_the_best(self):
         d = tempfile.mkdtemp()
         try:
@@ -183,6 +280,60 @@ class AutoBands(unittest.TestCase):
         finally:
             shutil.rmtree(d)
 
+    def test_live_band_control_auto_and_manual(self):
+        """Writing archive/receiver_control.json switches between auto and manual bands cleanly."""
+        d = tempfile.mkdtemp()
+        try:
+            quiet = os.path.join(d, "dumphfdl")
+            with open(quiet, "w") as f:
+                f.write("#!/bin/sh\n[ \"$1\" = --version ] && { echo 'dumphfdl 1.0'; exit 0; }\nexec sleep 60\n")
+            os.chmod(quiet, 0o755)
+            arch = os.path.join(d, "archive")
+            os.makedirs(arch)
+            proc = subprocess.Popen([sys.executable, os.path.join(HERE, "..", "hfdl_receiver.py"),
+                                     "--band", "auto", "--bands", "13,11", "--dwell", "15",
+                                     "--archive", arch, "--dumphfdl", quiet, "--source-cmd", "sleep 60"],
+                                    stderr=subprocess.PIPE, text=True)
+            p = os.path.join(arch, "receiver.json")
+            ctrl = os.path.join(arch, "receiver_control.json")
+
+            def wait_for(pred, timeout=8.0):
+                end = time.time() + timeout
+                st = None
+                while time.time() < end:
+                    if os.path.exists(p):
+                        try:
+                            with open(p) as f:
+                                st = json.load(f)
+                            if pred(st):
+                                return st
+                        except ValueError:
+                            pass
+                    time.sleep(0.15)
+                return st
+
+            st = wait_for(lambda s: s.get("mode") == "auto" and s.get("band") == 13)
+            self.assertIsNotNone(st)
+            self.assertEqual((st["mode"], st["band"]), ("auto", 13))
+
+            # Switch to manual band 10
+            with open(ctrl, "w") as f:
+                json.dump({"mode": "manual", "band": 10, "t": time.time()}, f)
+            st = wait_for(lambda s: s.get("mode") == "fixed" and s.get("band") == 10)
+            self.assertEqual((st["mode"], st["band"], st["restarts"]), ("fixed", 10, 0))
+
+            # Switch back to auto
+            with open(ctrl, "w") as f:
+                json.dump({"mode": "auto", "band": None, "t": time.time() + 1}, f)
+            st = wait_for(lambda s: s.get("mode") == "auto" and s.get("band") in (13, 11))
+            self.assertEqual((st["mode"], st["restarts"]), ("auto", 0))
+            self.assertIn(st["band"], (13, 11))
+
+            proc.terminate()
+            proc.communicate(timeout=20)
+        finally:
+            shutil.rmtree(d)
+
 
 class Rollup(unittest.TestCase):
     @classmethod
@@ -191,12 +342,13 @@ class Rollup(unittest.TestCase):
         cls.arch = os.path.join(cls.dir, "archive")
         os.makedirs(cls.arch)
         shutil.copy(SAMPLE, os.path.join(cls.arch, "capture.jsonl"))
-        # receiver lines: listened to 13276 for 10 minutes on either side of an hour
+        # receiver lines: listened to 13276 for 10 minutes on either side of an hour, with noise floor
         with open(os.path.join(cls.arch, "hfdl-20260823.jsonl"), "w") as f:
             t0 = 1787526000 - 600
             for i in range(21):
                 ev = "start" if i == 0 else "stop" if i == 20 else "heartbeat"
-                f.write(json.dumps({"receiver": {"t": t0 + 60 * i, "event": ev, "band": 13, "channels": [13276.0]}}) + "\n")
+                f.write(json.dumps({"receiver": {"t": t0 + 60 * i, "event": ev, "band": 13,
+                                                 "channels": [13276.0], "noise_dbfs": {"13276.0": -96.5}}}) + "\n")
         cls.db = os.path.join(cls.dir, "obs.db")
         cls.n = rollup.rollup(cls.arch, cls.db)
         cls.con = sqlite3.connect(cls.db)
@@ -256,6 +408,41 @@ class Rollup(unittest.TestCase):
         self.assertEqual([(r[0], r[1]) for r in rows], [(1787522400, 13276.0), (1787526000, 13276.0)])
         self.assertEqual([r[2] for r in rows], [600, 600])
 
+    def test_noise_skew_perf_and_cross_run_dedup(self):
+        n_rows = self.q("SELECT freq, SUM(noise_sum)/SUM(noise_n) FROM channel_noise GROUP BY freq")
+        self.assertEqual(len(n_rows), 1)
+        self.assertAlmostEqual(n_rows[0][1], -96.5, places=1)
+        self.assertGreater(self.q("SELECT COUNT(*) FROM skew_stats")[0][0], 0)
+        self.assertGreater(self.q("SELECT COUNT(*) FROM perf_stats")[0][0], 0)
+        # Cross-run ACARS deduplication: append a repeat ACARS message in a new rollup() call
+        d = tempfile.mkdtemp()
+        try:
+            arch = os.path.join(d, "arch")
+            os.makedirs(arch)
+            db = os.path.join(d, "db.sqlite")
+            msg = {"hfdl": {"t": {"sec": 1787525000, "usec": 0}, "freq": 13276000, "bit_rate": 300,
+                            "sig_level": -90.0, "noise_level": -95.0,
+                            "lpdu": {"err": False, "src": {"type": "Aircraft", "id": 5},
+                                     "dst": {"type": "Ground station", "id": 4},
+                                     "type": {"id": 29, "name": "Unnumbered ack'ed data"},
+                                     "hfnpdu": {"err": False, "type": {"id": 255, "name": "Enveloped data"},
+                                                "acars": {"err": False, "reg": ".N12345", "label": "H1",
+                                                          "blk_id": "1", "msg_num": "M01", "msg_text": "HELLO"}}}}}
+            p1 = os.path.join(arch, "hfdl-20260823.jsonl")
+            with open(p1, "w") as f:
+                f.write(json.dumps(msg) + "\n")
+            rollup.rollup(arch, db)
+            # Append duplicate 60 s later and run a fresh rollup process/call
+            msg["hfdl"]["t"]["sec"] = 1787525060
+            with open(p1, "a") as f:
+                f.write(json.dumps(msg) + "\n")
+            rollup.rollup(arch, db)
+            con = sqlite3.connect(db)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 1)
+            con.close()
+        finally:
+            shutil.rmtree(d)
+
     def test_page_data(self):
         t = systable.parse()
         st = {"lat": 29.94, "lon": -89.96}
@@ -263,6 +450,9 @@ class Rollup(unittest.TestCase):
         rh = next(s for s in o["stations"] if s["id"] == 4)
         self.assertTrue(rh["heard"])
         self.assertGreater(rh["km"], 1500)
+        self.assertTrue(any(b["band"] == 10 for b in o["available_bands"]))
+        o1 = api.overview(self.db, self.arch, t, 1, st)
+        self.assertEqual(o1["hours"], 1)
         p = api.propagation(self.db, t, 3650, None, st)
         row = next(r for r in p["rows"] if r["gs"] == 4 and r["freq"] == 13276.0)
         # 600 s in each of two hours: both count as listened (the threshold is 120 s)
@@ -279,6 +469,9 @@ class Rollup(unittest.TestCase):
 class TextPosition(unittest.TestCase):
     def test_forms(self):
         self.assertEqual(rollup.text_position("/POS N21306W091291/ALT", "80"), (21.51, -91.485))
+        self.assertEqual(rollup.text_position("POS N4712.0W12230.0", "H1"), (47.2, -122.5))
+        self.assertEqual(rollup.text_position("POS N47.25W122.50", "H1"), (47.25, -122.5))
+        self.assertEqual(rollup.text_position("POS 4730N12215W", "H1"), (47.5, -122.25))
         self.assertIsNone(rollup.text_position("WX N21306W091291", "C1"))
         self.assertIsNone(rollup.text_position("POS N21996W091291", "H1"))
 

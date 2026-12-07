@@ -8,28 +8,34 @@ position reports and logons, mostly from aircraft over oceans and remote land.
 Two parts, joined by an archive of JSON lines:
 
 ```
-Airspy HF+ ─ airspyhf_rx ─ dumphfdl ─ hfdl_receiver.py ─┬─ archive/hfdl-YYYYMMDD.jsonl ─ rollup.py ─ observatory.db ─ server.py :8897
-                                                        ├─ UDP: dumphfdl JSON to acarshub, aggregators
-                                                        └─ archive/receiver.json (the receiver's state, for the live panel)
+Airspy HF+ / SDRplay RSP1A ─ decoder/hfdl-rx (C11, libairspyhf/SoapySDR + libacars-2) ─ hfdl_receiver.py ─┬─ archive/hfdl-YYYYMMDD.jsonl ─ rollup.py ─ observatory.db ─ server.py :8897
+                                                                                                           ├─ UDP: JSON to acarshub, aggregators
+                                                                                                           └─ archive/receiver.json (live state + per-channel S-meter)
 ```
 
-**The decoder is dumphfdl** (Tomasz Lemiech, GPL-3.0), run as its own program.
-There is no clean-room HFDL decoder yet (VDL2 has one, the MIT decoder in
-vdl2-observatory). This project is GPL-3.0 like its siblings. Nothing in the
-dashboard depends on dumphfdl beyond its JSON, so a clean-room decoder that
-writes the same JSON can replace it later.
+**Clean-room C11 decoder (`decoder/hfdl-rx`, MIT).** Built from scratch against
+ICAO Annex 10 Vol. III Ch. 11 and ARINC 635 with no `dumphfdl` code:
+- Overlap-save FFT wideband channelizer (`fftw3f`) to 7.2 kHz (4× 1800 baud) with
+  Root-Raised-Cosine (α=0.31) matched filtering and per-channel noise-floor/RSSI tracking.
+- Doppler-grid (±12.5 Hz) M1×2 preamble sync and M2 cyclic-shift mode classification.
+- Two-pass **bidirectional T/2 RLS-DFE equalizer** (plus probe-interpolated coherent
+  fallback for low-SNR flat fading), fade-weighted soft-decision K=7 Viterbi, and
+  clean-room SPDU/MPDU/LPDU/HFNPDU parsers linking MIT-licensed `libacars-2`.
+- Direct `libairspyhf` (Airspy HF+) and `SoapySDR` (SDRplay RSP1A/RSP1B/RSPdx/RSPduo
+  via `SoapySDRPlay3`, RSP1 via `SoapyMiri`, etc.) streaming, auto-detected at startup,
+  plus `--iq-file` / stdin (`CF32`, `CS16`, `CU8`) support.
 
 ## Quick start
 
-With dumphfdl and the Airspy HF+ tools installed and the HF+ plugged in:
+With `gcc`, `fftw3f`, `libacars-2`, and either `libairspyhf` (Airspy HF+) or `libsoapysdr-dev` (SDRplay RSP1A/RSP1) installed and your SDR plugged in:
 
 ```bash
-./install.sh            # checks, runs the tests, installs three systemd user services
+./install.sh            # builds decoder/hfdl-rx, runs tests, installs systemd user services
 ```
 
 | Service | What it is |
 | --- | --- |
-| `hfdl-receiver` | the receiver: HF+ → dumphfdl → archive, with band choice |
+| `hfdl-receiver` | the receiver: auto-detected SDR → `hfdl-rx` → archive, with band choice |
 | `hfdl-rollup.timer` | folds the archive into the database every minute |
 | `hfdl-observatory` | the dashboard on port 8897 |
 
@@ -38,8 +44,8 @@ after an edit, `systemctl --user restart hfdl-receiver` (or `hfdl-observatory`).
 Logs: `journalctl --user -u hfdl-receiver -f`. `./install.sh --uninstall` removes
 the services and keeps the archive, database and settings.
 
-The dashboard has no login. It only reads, but it shows what your receiver hears.
-Put it behind a proxy with a login before opening port 8897 to the internet.
+The dashboard has no login, and includes a live Auto/Manual band selector for the
+receiver. Put it behind a proxy with a login before opening port 8897 to the internet.
 
 Port 8897: the other observatories use 8888 to 8896 (iridium 8890, VDL2 8891).
 
@@ -148,13 +154,14 @@ the Volaris 5504 position report whose route and position cross-check.
 
 | | |
 | --- | --- |
-| `hfdl_receiver.py` | the receiver |
+| `decoder/` | clean-room C11 HFDL decoder (`hfdl-rx`, MIT) |
+| `hfdl_receiver.py` | the receiver & auto-band controller |
 | `observatory/systable.py` | the system table and band plan |
 | `observatory/rollup.py` | archive → database |
 | `observatory/api.py` | each page's data |
-| `observatory/ui.py`, `views.py` | the pages |
+| `observatory/ui.py`, `views.py` | the pages (with solar grayline, S-meter, band heatmap) |
 | `observatory/server.py` | the HTTP server |
-| `data/systable.conf` | dumphfdl's system table, v52 |
+| `data/systable.json` | clean-room JSON system table, v52 |
 | `data/outlines.json` | Natural Earth map outlines |
 | `systemd/`, `install.sh` | services |
 

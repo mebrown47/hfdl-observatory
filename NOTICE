@@ -2,16 +2,21 @@ hfdl-observatory
 Copyright (c) 2026 Mike Brown
 GPL-3.0-or-later (see LICENSE)
 
-Third-party material:
+Clean-room decoder (decoder/):
+- hfdl-rx: clean-room C11 HFDL physical and link-layer decoder built from
+  ICAO Annex 10 Vol. III Ch. 11 and ARINC 635 specifications (MIT license).
 
-- Tomasz Lemiech: dumphfdl (https://github.com/szpajder/dumphfdl), GPL-3.0.
-  Not included: hfdl_receiver.py runs it as a separate program and archives its
-  JSON output. data/systable.conf is dumphfdl's HFDL system table (version 52),
-  as distributed with dumphfdl.
+Third-party libraries and material:
+- libacars-2 (https://github.com/szpajder/libacars), MIT license: linked by
+  decoder/hfdl-rx for ACARS, Media Advisory, ARINC 622 (ADS-C, CPDLC), and MIAM
+  application-layer decoding.
+- libairspyhf (Airspy), BSD-3-Clause: direct Airspy HF+ SDR streaming (optional).
+- SoapySDR (PothosWare), BSL-1.0: vendor-neutral SDR streaming including SDRplay
+  RSP1A (via SoapySDRPlay3) and RSP1 (via SoapyMiri) (optional).
+- FFTW3 (fftw.org), GPL-2.0-or-later: wideband FFT channelization.
 - Natural Earth (naturalearthdata.com), public domain: data/outlines.json, the
-  map outlines and place names, as built for vdl2-observatory by its
-  data/build_outlines.py.
-- The page style, the server's layout and the rollup's incremental design follow
-  vdl2-observatory (Mike Brown, GPL-3.0-or-later).
-- tests/data/sample.jsonl is dumphfdl output from the author's own reception
-  (hfdl-tools captures, 2026-08-23/24).
+  map outlines and place names, as built for vdl2-observatory.
+- The page style, server layout and incremental rollup follow vdl2-observatory
+  (Mike Brown, GPL-3.0-or-later).
+- tests/data/sample.jsonl is real HFDL reception output from the author's own
+  receiver (2026-08-23/24).

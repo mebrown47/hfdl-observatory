@@ -8,9 +8,8 @@
 #   ./install.sh --uninstall  stop and remove the services (archive, database and settings stay)
 #   ./install.sh --dry-run    say what it would do, change nothing
 #
-# It does not build dumphfdl. dumphfdl needs liquid-dsp, libconfig++, fftw3f
-# and libacars; see README.md. It finds dumphfdl on PATH or in
-# ~/hfdl-tools/bin, or wherever --dumphfdl in HFDL_ARGS says.
+# Builds the clean-room C11 decoder (decoder/hfdl-rx, needs gcc, fftw3f,
+# libacars-2, libairspyhf), runs the test suite, and installs the services.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,15 +40,41 @@ case "${1:-}" in
   *) sed -n '5,9p' "$0"; exit 2 ;;
 esac
 
-info "Checking"
+info "Checking prerequisites"
 command -v python3 >/dev/null || die "python3 is needed"
 ok "python3 $(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
-DUMP=$(python3 -c "import sys; sys.path.insert(0, '$DIR'); import hfdl_receiver as r; print(r.find_dumphfdl('')[0] or '')")
-if [ -n "$DUMP" ]; then ok "dumphfdl: $DUMP"; else warn "dumphfdl not found: install it, or put --dumphfdl PATH in HFDL_ARGS ($ENVF)"; fi
-if command -v airspyhf_rx >/dev/null; then ok "airspyhf_rx: $(command -v airspyhf_rx)"
-else warn "airspyhf_rx not found (the Airspy HF+ tools); another radio needs --source-cmd in HFDL_ARGS"; fi
-if command -v lsusb >/dev/null && lsusb | grep -qi '03eb:800c'; then ok "an Airspy HF+ is plugged in"
-else warn "no Airspy HF+ on USB right now"; fi
+command -v gcc >/dev/null || die "gcc is needed (sudo apt install gcc make pkg-config)"
+command -v make >/dev/null || die "make is needed (sudo apt install gcc make pkg-config)"
+pkg-config --exists fftw3f 2>/dev/null || die "fftw3f dev headers missing (sudo apt install libfftw3-dev)"
+pkg-config --exists libacars-2 2>/dev/null || [ -f /usr/local/include/libacars-2/libacars/acars.h ] || \
+  die "libacars-2 dev headers missing (install libacars-2 first)"
+if ! pkg-config --exists libairspyhf 2>/dev/null && ! pkg-config --exists SoapySDR 2>/dev/null; then
+  die "need libairspyhf-dev (Airspy HF+) or libsoapysdr-dev (SDRplay RSP1A/RSP1): sudo apt install libsoapysdr-dev soapysdr-tools"
+fi
+
+info "Building clean-room decoder (decoder/hfdl-rx)"
+if [ "$DRY" = 1 ]; then
+  printf '  would: make -C %s/decoder\n' "$DIR"
+else
+  make -C "$DIR/decoder" >/dev/null || die "failed to build decoder/hfdl-rx (check gcc, fftw3f, libacars-2, libsoapysdr-dev / libairspyhf-dev)"
+  ok "built: $DIR/decoder/hfdl-rx ($("$DIR/decoder/hfdl-rx" --version))"
+fi
+
+info "Checking hardware"
+DEC=$(python3 -c "import sys; sys.path.insert(0, '$DIR'); import hfdl_receiver as r; print(r.find_decoder('')[0] or '')")
+if [ -n "$DEC" ]; then ok "decoder: $DEC"; else warn "decoder not found: run make -C decoder"; fi
+if command -v lsusb >/dev/null && lsusb | grep -qi '03eb:800c'; then
+  ok "Airspy HF+ detected (auto-selected by hfdl-receiver)"
+elif command -v lsusb >/dev/null && lsusb | grep -qiE '1df7:30[0-9a-f]{2}'; then
+  ok "SDRplay RSP1A/RSP detected (auto-selected via SoapySDRPlay3)"
+  if command -v SoapySDRUtil >/dev/null && ! SoapySDRUtil --info 2>/dev/null | grep -qi 'sdrplay'; then
+    warn "SoapySDRPlay3 module not found — install SDRplay API v3 + SoapySDRPlay3 so driver=sdrplay works"
+  fi
+elif command -v lsusb >/dev/null && lsusb | grep -qi '1df7:2500'; then
+  ok "SDRplay RSP1 / MSi2500 detected (auto-selected via SoapyMiri)"
+else
+  warn "no Airspy HF+ or SDRplay device on USB right now (plug it in anytime — hfdl-receiver auto-detects it)"
+fi
 
 info "Testing"
 python3 -m unittest discover -s "$DIR/tests" 2>&1 | tail -1 | grep -q '^OK' || die "the tests fail: python3 -m unittest discover -s tests"
@@ -61,10 +86,11 @@ for s in hfdl-receiver.service hfdl-rollup.service hfdl-rollup.timer hfdl-observ
   if [ "$DRY" = 1 ]; then printf '  would: write %s\n' "$UNITS/$s"
   else sed "s#@DIR@#$DIR#g" "$DIR/systemd/$s" > "$UNITS/$s"; fi
 done
-if [ ! -e "$ENVF" ]; then run cp "$DIR/systemd/hfdl-observatory.env.example" "$ENVF"; ok "settings: $ENVF (edit, then restart)"
+if [ ! -e "$ENVF" ]; then run cp "$DIR/systemd/hfdl-observatory.env.example" "$ENVF"; ok "settings: $ENVF (optional — auto-detects SDR out of the box)"
 else ok "settings kept: $ENVF"; fi
 run systemctl --user daemon-reload
 run systemctl --user enable --now "${SERVICES[@]}"
+run systemctl --user restart hfdl-receiver.service hfdl-observatory.service
 if ! loginctl show-user "$USER" 2>/dev/null | grep -q 'Linger=yes'; then
   warn "user services stop when you log out; to keep them running: sudo loginctl enable-linger $USER"
 fi

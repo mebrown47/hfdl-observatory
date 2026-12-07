@@ -19,11 +19,12 @@ Frequencies here are HFDL *assigned* frequencies, as published and as dumphfdl
 takes them; the signal is upper sideband, centred 1.44 kHz above.
 """
 
+import json
 import os
 import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_PATH = os.path.join(HERE, "..", "data", "systable.conf")
+DEFAULT_PATH = os.path.join(HERE, "..", "data", "systable.json")
 
 # band (MHz, as people name them) -> centre in kHz, for 768 kS/s
 CENTRES = {2: 2960.0, 3: 3450.0, 4: 4660.0, 5: 5585.5, 6: 6620.5, 8: 8901.0,
@@ -40,10 +41,21 @@ SPUR = (4.0, 5.5)        # kHz above centre: the HF+ spur
 
 def parse(path=None):
     """{"version": N, "stations": {id: {"id", "name", "lat", "lon", "freqs": [kHz]}}}.
-    A small reader for the one shape this file has, not libconfig in general."""
+    Reads clean-room JSON (data/systable.json) or legacy libconfig systable.conf."""
     path = path or DEFAULT_PATH
     with open(path, encoding="utf-8") as f:
         text = f.read()
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        raw = json.loads(stripped)
+        out = {"version": raw.get("version"), "stations": {}}
+        for s in raw.get("stations") or []:
+            st = {"id": int(s["id"]), "name": s.get("name") or "",
+                  "lat": float(s["lat"]) if s.get("lat") is not None else None,
+                  "lon": float(s["lon"]) if s.get("lon") is not None else None,
+                  "freqs": sorted(float(x) for x in (s.get("freqs") or s.get("frequencies") or []))}
+            out["stations"][st["id"]] = st
+        return out
     text = re.sub(r"(#|//)[^\n]*", "", text)
     m = re.search(r"version\s*=\s*(\d+)", text)
     out = {"version": int(m.group(1)) if m else None, "stations": {}}

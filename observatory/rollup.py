@@ -117,6 +117,21 @@ def init_db(con):
             txt TEXT, app TEXT, snr REAL, bitrate INTEGER);
         CREATE INDEX IF NOT EXISTS messages_t ON messages(t);
         CREATE INDEX IF NOT EXISTS messages_key ON messages(key, t);
+        -- per-channel noise floor from hfdl-rx telemetry heartbeats
+        CREATE TABLE IF NOT EXISTS channel_noise (
+            hour INTEGER, freq REAL, noise_sum REAL DEFAULT 0, noise_n INTEGER DEFAULT 0,
+            PRIMARY KEY (hour, freq));
+        -- carrier frequency skew (Hz) per ground station & channel
+        CREATE TABLE IF NOT EXISTS skew_stats (
+            hour INTEGER, gs INTEGER, freq REAL, skew_sum REAL DEFAULT 0, skew_n INTEGER DEFAULT 0,
+            PRIMARY KEY (hour, gs, freq));
+        -- aircraft Performance Data (HFNPDU 209) link-health telemetry
+        CREATE TABLE IF NOT EXISTS perf_stats (
+            t INTEGER, key TEXT, flight TEXT, gs INTEGER, freq REAL,
+            rx_ok_300 INTEGER, rx_ok_600 INTEGER, rx_ok_1200 INTEGER, rx_ok_1800 INTEGER,
+            rx_err INTEGER, tx_tot INTEGER, spdus_ok INTEGER, spdus_missed INTEGER,
+            search_cnt INTEGER, disabled_s INTEGER, cause TEXT);
+        CREATE INDEX IF NOT EXISTS perf_stats_t ON perf_stats(t);
         """)
     con.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
 
@@ -160,24 +175,46 @@ def find_adsc_positions(node, out):
             find_adsc_positions(v, out)
 
 
-# ACARS free-text position reports: "POSN47123W122456" style and "N47123W122456"
+# ACARS free-text position reports:
+#   1) "N47123W122456" (DDMMm DDDMMm)
+#   2) "N4712.3W12245.6" (DDMM.m DDDMM.m)
+#   3) "N47.205W122.760" (decimal degrees)
+#   4) "4712N12245W" (DDMM[NS] DDDMM[EW])
 RE_POS = re.compile(r"\b([NS])\s?(\d{2})(\d{2})(\d)\s?,?\s?([EW])\s?(\d{3})(\d{2})(\d)\b")
+RE_POS_DOT = re.compile(r"\b([NS])\s?(\d{2})(\d{2}\.\d+)\s?,?\s?([EW])\s?(\d{3})(\d{2}\.\d+)\b")
+RE_POS_DEC = re.compile(r"\b([NS])\s?(\d{1,2}\.\d{2,5})\s?,?\s?([EW])\s?(\d{1,3}\.\d{2,5})\b")
+RE_POS_REV = re.compile(r"\b(\d{2})(\d{2})([NS])\s?,?\s?(\d{3})(\d{2})([EW])\b")
 
 
 def text_position(txt, lbl):
     """A position the aircraft gives in an ACARS downlink: only in labels
-    that are position reports (H1/PR "POS", 4N, 16, 15, 5U), and only the
-    first, in the DDMMm DDDMMm form."""
+    that are position reports (H1/PR "POS", 4N, 16, 15, 5U, 10, 80)."""
     if not txt or not re.search(r"POS|^#?M?\d?PR", txt) and lbl not in ("16", "15", "4N", "5U", "10", "H1"):
         return None
     m = RE_POS.search(txt)
-    if not m:
-        return None
-    la = int(m[2]) + (int(m[3]) + int(m[4]) / 10) / 60
-    lo = int(m[6]) + (int(m[7]) + int(m[8]) / 10) / 60
-    if la > 90 or lo > 180 or int(m[3]) >= 60 or int(m[7]) >= 60:
-        return None
-    return (-la if m[1] == "S" else la, -lo if m[5] == "W" else lo)
+    if m:
+        la = int(m[2]) + (int(m[3]) + int(m[4]) / 10) / 60
+        lo = int(m[6]) + (int(m[7]) + int(m[8]) / 10) / 60
+        if la <= 90 and lo <= 180 and int(m[3]) < 60 and int(m[7]) < 60:
+            return (-la if m[1] == "S" else la, -lo if m[5] == "W" else lo)
+    m = RE_POS_DOT.search(txt)
+    if m:
+        la_m, lo_m = float(m[3]), float(m[6])
+        la, lo = int(m[2]) + la_m / 60, int(m[5]) + lo_m / 60
+        if la <= 90 and lo <= 180 and la_m < 60 and lo_m < 60:
+            return (-la if m[1] == "S" else la, -lo if m[4] == "W" else lo)
+    m = RE_POS_DEC.search(txt)
+    if m:
+        la, lo = float(m[2]), float(m[4])
+        if la <= 90 and lo <= 180:
+            return (-la if m[1] == "S" else la, -lo if m[3] == "W" else lo)
+    m = RE_POS_REV.search(txt)
+    if m:
+        la_m, lo_m = int(m[2]), int(m[5])
+        la, lo = int(m[1]) + la_m / 60, int(m[4]) + lo_m / 60
+        if la <= 90 and lo <= 180 and la_m < 60 and lo_m < 60:
+            return (-la if m[3] == "S" else la, -lo if m[6] == "W" else lo)
+    return None
 
 
 class Ingest:
@@ -217,7 +254,8 @@ class Ingest:
 
     def receiver(self, r):
         """Count the seconds since the receiver's previous line as listened
-        to on the previous line's channels (a dwell ends with "stop")."""
+        to on the previous line's channels (a dwell ends with "stop"), and
+        record per-channel noise-floor telemetry if present."""
         t = r.get("t")
         if t is None:
             return
@@ -225,6 +263,15 @@ class Ingest:
         if prev and prev[2] != "stop" and 0 < t - prev[0] <= LISTEN_GAP + 30:
             self.add_listen(prev[0], t, prev[1])
         self.listen_last = (t, r.get("channels") or [], r.get("event"))
+        nmap = r.get("noise_dbfs")
+        if isinstance(nmap, dict):
+            hour = int(t) // 3600 * 3600
+            for fk, db in nmap.items():
+                try:
+                    bump(self.con, "channel_noise", {"hour": hour, "freq": round(float(fk), 1)},
+                         {"noise_sum": float(db), "noise_n": 1})
+                except (TypeError, ValueError):
+                    pass
 
     def add_listen(self, t0, t1, chans):
         while t0 < t1:
@@ -261,7 +308,7 @@ class Ingest:
             bump(self.con, "snr_bins", {"hour": hour, "freq": freq, "bin": b}, {"n": 1})
         if sp:
             adds["spdus"] = 1
-            self.squitter(sp, t, hour, freq, snr)
+            self.squitter(sp, t, hour, freq, snr, h.get("freq_skew"))
         elif lp:
             src, dst = lp.get("src") or {}, lp.get("dst") or {}
             up = gs_of(src) is not None
@@ -271,16 +318,22 @@ class Ingest:
             if up and gs is not None:
                 bump(self.con, "gs_heard", {"hour": hour, "gs": gs, "freq": freq}, {"up": 1},
                      {"best_snr": snr, "last": t})
+                if h.get("freq_skew") is not None:
+                    bump(self.con, "skew_stats", {"hour": hour, "gs": gs, "freq": freq},
+                         {"skew_sum": float(h["freq_skew"]), "skew_n": 1})
             n_acars, n_pos, n_logon = self.lpdu(h, lp, t, freq, snr, gs, ac, up)
             adds["acars"], adds["pos"], adds["logons"] = n_acars, n_pos, n_logon
         bump(self.con, "hourly", {"hour": hour, "freq": freq}, adds)
 
-    def squitter(self, sp, t, hour, freq, snr):
+    def squitter(self, sp, t, hour, freq, snr, skew=None):
         via = gs_of(sp.get("src") or {})
         if via is None:
             return
         bump(self.con, "gs_heard", {"hour": hour, "gs": via, "freq": freq}, {"spdus": 1},
              {"best_snr": snr, "last": t})
+        if skew is not None:
+            bump(self.con, "skew_stats", {"hour": hour, "gs": via, "freq": freq},
+                 {"skew_sum": float(skew), "skew_n": 1})
         for s in sp.get("gs_status") or []:
             gs = gs_of(s.get("gs") or {})
             if gs is None:
@@ -332,6 +385,21 @@ class Ingest:
                             f = round(float(x["freq"]), 1)
                             self.con.execute("INSERT INTO ac_heard VALUES (?,?,?,?,?,?,?)",
                                              (t, key, p["lat"], p["lon"], g, f, int(f in heard)))
+        if "Performance" in nt and n.get("pdu_stats") and not up:
+            ps = n["pdu_stats"]
+            rx_ok = ps.get("mpdus_rx_ok_cnt") or {}
+            rx_err = ps.get("mpdus_rx_err_cnt") or {}
+            tx = ps.get("mpdus_tx_cnt") or {}
+            self.con.execute(
+                "INSERT INTO perf_stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (t, key, flight, gs, freq,
+                 rx_ok.get("300bps", 0), rx_ok.get("600bps", 0),
+                 rx_ok.get("1200bps", 0), rx_ok.get("1800bps", 0),
+                 sum(rx_err.values()), sum(tx.values()),
+                 ps.get("spdus_rx_ok_cnt", 0), ps.get("spdus_missed_cnt", 0),
+                 (n.get("freq_search_cnt") or {}).get("cur_leg", 0),
+                 (n.get("hfdl_disabled_duration") or {}).get("this_leg", 0),
+                 (n.get("last_freq_change_cause") or {}).get("descr")))
         a = n.get("acars")
         if a and not a.get("err"):
             reg = clean_reg(a.get("reg"))
@@ -344,14 +412,24 @@ class Ingest:
                 if k in a:
                     app = k
                     break
-            dk = (reg, a.get("msg_num"), a.get("blk_id"), txt)
-            if t - self.recent_msgs.get(dk, -1e9) > DUP_WINDOW:
+            msn = a.get("msg_num")
+            blk = a.get("blk_id")
+            dk = (reg, msn, blk, txt)
+            is_dup = (t - self.recent_msgs.get(dk, -1e9) <= DUP_WINDOW)
+            if not is_dup:
+                # Cross-run deduplication across 1-minute rollup timer invocations
+                row = self.con.execute(
+                    "SELECT 1 FROM messages WHERE t >= ? AND t <= ? AND reg=? AND "
+                    "COALESCE(msn,'')=? AND COALESCE(blk,'')=? AND txt=? LIMIT 1",
+                    (t - DUP_WINDOW, t + 5, reg or "", msn or "", blk or "", txt)).fetchone()
+                is_dup = row is not None
+            if not is_dup:
                 self.recent_msgs[dk] = t
                 self.con.execute(
                     "INSERT INTO messages (t, freq, gs, dir, key, icao, reg, flt, lbl, blk, msn, txt, app, snr, bitrate) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (t, freq, gs, "UL" if up else "DL", key, icao, reg, flight, a.get("label"), a.get("blk_id"),
-                     a.get("msg_num"), txt, json.dumps(a.get(app))[:20000] if app else None, snr, h.get("bit_rate")))
+                    (t, freq, gs, "UL" if up else "DL", key, icao, reg, flight, a.get("label"), blk,
+                     msn, txt, json.dumps(a.get(app))[:20000] if app else None, snr, h.get("bit_rate")))
                 n_acars = msgs = 1
                 if not up:
                     adsc = []

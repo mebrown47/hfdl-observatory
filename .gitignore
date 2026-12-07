@@ -3,3 +3,5 @@ observatory/observatory.db*
 __pycache__/
 *.pyc
 VERSION
+decoder/*.o
+decoder/hfdl-rx

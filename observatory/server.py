@@ -13,6 +13,7 @@ archive. Stdlib only, no external assets. Adapted from the VDL2 Observatory.
   GET /flights          aircraft and their reported positions
   GET /messages         ACARS search; /api/messages.csv downloads
   GET /api/<page>       each page's data
+  POST /api/receiver/band  switch receiver between auto and a manual band
   GET /map.json         the map's background (data/outlines.json)
   GET /healthz          ok
 
@@ -65,7 +66,7 @@ def running_version():
 
 VERSION = running_version()
 FOOTER = ('<footer style="color:var(--dim,#8b98a5);font-size:11.5px;text-align:center;margin:18px 0 22px">'
-          'hfdl-observatory ' + htmllib.escape(VERSION) + ' · decoding by dumphfdl (Tomasz Lemiech, GPL-3.0) · '
+          'hfdl-observatory ' + htmllib.escape(VERSION) + ' · clean-room decoder: hfdl-rx (MIT) + libacars-2 (MIT) · '
           'map: Natural Earth</footer>\n')
 _map_v = {}
 
@@ -188,7 +189,7 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/api/overview":
             self._json(api.overview, self.db, self.archive, T, g("hours", 24), State.get_station())
         elif u.path == "/api/propagation":
-            self._json(api.propagation, self.db, T, g("days", 7), g("band"), State.get_station())
+            self._json(api.propagation, self.db, T, g("days", 7), g("band"), State.get_station(), self.archive)
         elif u.path == "/api/network":
             self._json(api.network, self.db, T, g("hours", 48))
         elif u.path == "/api/flights":
@@ -220,6 +221,52 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "not found", "text/plain")
 
     do_HEAD = do_GET
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        if u.path != "/api/receiver/band":
+            self._send(404, json.dumps({"error": "not found"}), "application/json")
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0 or n > 4096:
+            self._send(400, json.dumps({"error": "invalid request body"}), "application/json")
+            return
+        try:
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self._send(400, json.dumps({"error": "invalid JSON"}), "application/json")
+            return
+        mode = req.get("mode")
+        if mode == "manual":
+            mode = "fixed"
+        if mode not in ("auto", "fixed"):
+            self._send(400, json.dumps({"error": "mode must be 'auto' or 'manual'"}), "application/json")
+            return
+        band = None
+        if mode == "fixed":
+            try:
+                band = int(req.get("band"))
+            except (TypeError, ValueError):
+                self._send(400, json.dumps({"error": "band must be an integer MHz band"}), "application/json")
+                return
+            T = State.get_table()
+            if band not in systable.CENTRES or not systable.plan(T, band)[1]:
+                self._send(400, json.dumps({"error": "unknown HFDL band: %s" % band}), "application/json")
+                return
+        cmd = {"mode": mode, "band": band, "t": round(time.time(), 3)}
+        try:
+            os.makedirs(self.archive, exist_ok=True)
+            p = os.path.join(self.archive, "receiver_control.json")
+            with open(p + ".tmp", "w") as f:
+                json.dump(cmd, f, separators=(",", ":"))
+            os.replace(p + ".tmp", p)
+        except OSError as e:
+            self._send(500, json.dumps({"error": str(e)}), "application/json")
+            return
+        self._send(200, json.dumps({"ok": True, **cmd}, separators=(",", ":")), "application/json")
 
 
 def main():

@@ -2,36 +2,31 @@
 # Copyright (c) 2026 Mike Brown
 # SPDX-License-Identifier: GPL-3.0-or-later
 """
-hfdl-receiver: HFDL off an Airspy HF+ (or any IQ source), through dumphfdl,
-into the archive the HFDL Observatory reads.
+hfdl-receiver: HFDL off an Airspy HF+ (or any IQ source), through our clean-room
+C11 decoder (decoder/hfdl-rx), into the archive the HFDL Observatory reads.
 
     hfdl_receiver.py --band auto --archive ~/hfdl-archive
     hfdl_receiver.py --band 13 --udp 127.0.0.1:5556 --station-id XX-HFDL
     hfdl_receiver.py --iq-file cap.cs16 --format ci16 --rate 192000 --centre 8901
     hfdl_receiver.py --list-bands
 
-It runs two programs and owns neither's decoding:
+Pipeline:
+    Airspy HF+ (direct libairspyhf inside hfdl-rx, or --source-cmd)
+        -> decoder/hfdl-rx
+        -> hfdl_receiver.py
+            |-> archive/hfdl-YYYYMMDD.jsonl  (HFDL PDUs + receiver heartbeats + noise floor)
+            |-> UDP                          (acarshub, aggregators)
+            '-> archive/receiver.json        (live status + per-channel S-meter)
 
-    source (airspyhf_rx, or --source-cmd)  ->  dumphfdl  ->  this program
-                                                              |-> archive/hfdl-YYYYMMDD.jsonl
-                                                              |-> UDP (acarshub, aggregators)
-                                                              '-> archive/receiver.json (status)
-
-dumphfdl's JSON is archived exactly as dumphfdl writes it, one object per
-line, so a capture made with dumphfdl alone can be dropped into the archive
-and the Observatory reads it the same way. The receiver adds lines of its own,
-{"receiver": {...}}, saying which channels it listened to and when; that is
-how the Observatory can tell "the band was closed" from "we weren't there".
-
-Band choice (--band auto): the receiver keeps, for each band and UTC hour,
-an average of PDUs per minute (archive/band-history.json). At the end of
-each dwell it records the dwell's rate and moves to the band with the best
-average for the current hour. An hour without a score borrows one from the
-nearest hours that have one (up to NEAR hours away), so a band that has been
-poor all evening isn't tried again just because the hour changed; a band with
-no score near this hour goes first. A band not dwelt on for RETRY hours gets
-one dwell, so a band that opens (8 or 10 MHz after dawn) is found. The cost
-of a wrong guess is one dwell.
+Band choice (--band auto):
+  * Keeps an EWMA of PDUs/min by band and UTC hour in archive/band-history.json.
+  * Borrows nearby hours (within NEAR=3 h) so poor bands are not re-toured every
+    hour; probes stale bands after RETRY=3 h.
+  * Fast-probe scouting (--probe-mins, default 2.5 min): because active ground
+    stations squitter every 32 s, a band with 0 PDUs after 2.5 min exits early
+    instead of wasting a full 15-minute dwell.
+  * Squitter-guided awareness: tracks which bands ground stations advertise as
+    on-air in decoded SPDUs, prioritizing active bands when exploring.
 """
 
 import argparse
@@ -53,9 +48,11 @@ import systable  # noqa: E402
 RATE = 768000
 DEFAULT_AUTO_BANDS = [21, 17, 13, 11, 10, 8, 6, 5]
 HEARTBEAT = 60          # s between "receiver" lines in the archive
+STATS_INTERVAL = 10     # s between hfdl-rx channel noise/power telemetry updates
 EWMA = 0.3              # weight of a new dwell in a band's average
 NEAR = 3                # hours either side an unscored hour may borrow from
 RETRY = 3 * 3600        # s without a dwell after which a band is tried again
+ACTIVE_BAND_TTL = 2 * 3600  # s an SPDU-advertised band stays marked active
 
 
 def log(*a):
@@ -80,11 +77,16 @@ def version():
     return "unknown"
 
 
-def find_dumphfdl(given):
-    """The dumphfdl to run, and the environment it needs. A binary in a bin/
-    with a lib/ beside it (hfdl-tools' layout) gets that lib/ on its path."""
+def find_decoder(given=""):
+    """Locate the HFDL decoder binary (prefers clean-room decoder/hfdl-rx, falls
+    back to PATH hfdl-rx, or a user-specified binary)."""
     cands = [given] if given else []
-    cands += [p for p in (os.environ.get("DUMPHFDL"),) if p]
+    for var in ("HFDL_DECODER", "DUMPHFDL"):
+        if os.environ.get(var):
+            cands.append(os.environ[var])
+    cands.append(os.path.join(HERE, "decoder", "hfdl-rx"))
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        cands.append(os.path.join(d, "hfdl-rx"))
     for d in os.environ.get("PATH", "").split(os.pathsep):
         cands.append(os.path.join(d, "dumphfdl"))
     cands.append(os.path.expanduser("~/hfdl-tools/bin/dumphfdl"))
@@ -93,24 +95,92 @@ def find_dumphfdl(given):
             env = dict(os.environ)
             lib = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(c))), "lib")
             if os.path.basename(os.path.dirname(os.path.abspath(c))) == "bin" and os.path.isdir(lib) \
-                    and os.path.abspath(c) not in ("/usr/bin/dumphfdl", "/usr/local/bin/dumphfdl"):
+                    and os.path.abspath(c) not in ("/usr/bin/dumphfdl", "/usr/local/bin/dumphfdl",
+                                                   "/usr/bin/hfdl-rx", "/usr/local/bin/hfdl-rx"):
                 env["LD_LIBRARY_PATH"] = lib + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
             return os.path.abspath(c), env
     return None, None
 
 
-def dumphfdl_version(path, env=None):
-    """dumphfdl's own version, from its --version line
-    ("dumphfdl 1.7.0 (libacars 2.2.1)" gives "1.7.0 (libacars 2.2.1)")."""
+# Backwards-compatible aliases
+find_dumphfdl = find_decoder
+
+
+def decoder_version(path, env=None):
+    """Query decoder --version line ("hfdl-rx 0.2.0 (libacars 2.2.1)" -> "0.2.0 (libacars 2.2.1)")."""
     try:
         r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5, env=env)
     except (OSError, subprocess.SubprocessError):
         return "unknown"
     for line in (r.stdout + "\n" + r.stderr).splitlines():
-        m = re.match(r"\s*dumphfdl\s+(\S.*?)\s*$", line)
+        m = re.match(r"\s*(?:hfdl-rx|dumphfdl)\s+(\S.*?)\s*$", line)
         if m:
             return m.group(1)
     return "unknown"
+
+
+dumphfdl_version = decoder_version
+
+
+def is_clean_room(path, ver_str=""):
+    return os.path.basename(path) == "hfdl-rx" or "hfdl-rx" in (ver_str or "")
+
+
+def _usb_ids():
+    """Return set of lower-case 'vid:pid' strings for attached USB devices."""
+    ids = set()
+    root = "/sys/bus/usb/devices"
+    try:
+        for name in os.listdir(root):
+            vp = os.path.join(root, name, "idVendor")
+            pp = os.path.join(root, name, "idProduct")
+            if os.path.isfile(vp) and os.path.isfile(pp):
+                with open(vp) as f1, open(pp) as f2:
+                    ids.add("%s:%s" % (f1.read().strip().lower(), f2.read().strip().lower()))
+    except OSError:
+        pass
+    if not ids:
+        try:
+            out = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=3).stdout
+            for m in re.finditer(r"ID\s+([0-9a-fA-F]{4}:[0-9a-fA-F]{4})", out):
+                ids.add(m.group(1).lower())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ids
+
+
+SDRPLAY_V3_PIDS = {"1df7:3000", "1df7:3010", "1df7:3020", "1df7:3030", "1df7:3050", "1df7:3060"}
+
+
+def detect_sdr(ver_str="", usb_ids=None):
+    """Auto-detect plugged-in SDR hardware so `--band auto` works zero-config on
+    Airspy HF+, SDRplay RSP1A/RSP1B/RSPdx/RSPduo (SoapySDRPlay3), and RSP1/clone (SoapyMiri)."""
+    ids = _usb_ids() if usb_ids is None else set(x.lower() for x in usb_ids)
+    ver = (ver_str or "").lower()
+    has_soapy = "soapysdr" in ver
+    has_hf = "airspyhf" in ver or not has_soapy
+    if "03eb:800c" in ids and has_hf:
+        return {"kind": "airspyhf", "label": "Airspy HF+", "rate": RATE}
+    if (ids & SDRPLAY_V3_PIDS) and has_soapy:
+        return {
+            "kind": "soapysdr", "label": "SDRplay RSP1A/RSP (SoapySDRPlay3)",
+            "soapysdr": "driver=sdrplay", "rate": 2000000, "agc": "on",
+            "gain_elements": "RFGR=0", "soapy_settings": "rfnotch_ctrl=true,dabnotch_ctrl=true",
+        }
+    if "1df7:2500" in ids and has_soapy:
+        return {
+            "kind": "soapysdr", "label": "SDRplay RSP1 / MSi2500 (SoapyMiri)",
+            "soapysdr": "driver=miri", "rate": 2000000, "gain": 8.0,
+        }
+    if has_hf:
+        return {"kind": "airspyhf", "label": "Airspy HF+ (default)", "rate": RATE}
+    if has_soapy:
+        return {
+            "kind": "soapysdr", "label": "SDRplay (SoapySDR default)",
+            "soapysdr": "driver=sdrplay", "rate": 2000000, "agc": "on",
+            "gain_elements": "RFGR=0", "soapy_settings": "rfnotch_ctrl=true,dabnotch_ctrl=true",
+        }
+    return {"kind": "airspyhf", "label": "Airspy HF+", "rate": RATE}
 
 
 class Archive:
@@ -175,7 +245,6 @@ class BandHistory:
                 self.v = json.load(f)
         except (OSError, ValueError):
             pass
-        # bands scored before "tried" was kept count as just tried
         tried = self.v.setdefault("tried", {})
         for b in self.v:
             if b != "tried" and b not in tried:
@@ -205,20 +274,39 @@ class BandHistory:
             json.dump(self.v, f, indent=1, sort_keys=True)
         os.replace(tmp, self.path)
 
-    def choose(self, bands, hour, now=None):
-        """A band with no score near this hour first (in the given order); then
-        one not dwelt on for RETRY (the longest first); else the best estimate.
-        self.reason says which."""
+    def choose(self, bands, hour, now=None, active_bands=None):
+        """A band with no score near this hour first (preferring squitter-active
+        bands, then in the given order); then one not dwelt on for RETRY
+        (longest first); else the best estimate. self.reason says which."""
         now = now or time.time()
-        for b in bands:
-            if self.estimate(b, hour) is None:
-                self.reason = "not tried near this hour"
-                return b
+        active = set(active_bands or ())
+        unscored = [b for b in bands if self.estimate(b, hour) is None]
+        if unscored:
+            for b in unscored:
+                if b in active:
+                    self.reason = "not tried near this hour (active in squitters)"
+                    return b
+            self.reason = "not tried near this hour"
+            return unscored[0]
         tried = self.v.get("tried", {})
         due = [b for b in bands if now - tried.get(str(b), now) >= RETRY]
         if due:
-            b = min(due, key=lambda b: tried[str(b)])
+            # Prefer overdue bands that squitters confirm are on-air
+            due_active = [b for b in due if b in active]
+            pool = due_active if due_active else due
+            b = min(pool, key=lambda b: tried[str(b)])
             self.reason = "not tried for %.0f h" % ((now - tried[str(b)]) / 3600)
+            if due_active:
+                self.reason += " (active)"
+            return b
+        best_val = max(self.estimate(b, hour) for b in bands)
+        if best_val <= 0:
+            # All bands scored 0 near this hour: avoid spinning on bands[0] until RETRY.
+            # Prefer squitter-advertised active bands, else round-robin least-recently-tried.
+            act = [b for b in bands if b in active]
+            pool = act if act else bands
+            b = min(pool, key=lambda b: tried.get(str(b), 0))
+            self.reason = "all bands quiet; trying least recent" + (" (active)" if act else "")
             return b
         b = max(bands, key=lambda b: self.estimate(b, hour))
         self.reason = "best" if self.get(b, hour) is not None else "best, from nearby hours"
@@ -232,63 +320,189 @@ class Receiver:
         self.archive = Archive(a.archive)
         self.udp = Udp(a.udp)
         self.history = BandHistory(os.path.join(a.archive, "band-history.json"))
-        self.dumphfdl, self.env = find_dumphfdl(a.dumphfdl)
-        if not self.dumphfdl:
-            sys.exit("hfdl-receiver: dumphfdl not found (give --dumphfdl PATH)")
+        dec_arg = a.decoder or a.dumphfdl
+        self.decoder, self.env = find_decoder(dec_arg)
+        if not self.decoder:
+            sys.exit("hfdl-receiver: decoder not found (build decoder/hfdl-rx via `make -C decoder`, or give --decoder PATH)")
         self.version = version()
-        self.dumphfdl_version = dumphfdl_version(self.dumphfdl, self.env)
+        self.decoder_version = decoder_version(self.decoder, self.env)
+        self.native = is_clean_room(self.decoder, self.decoder_version)
+        # Auto-detect attached SDR (Airspy HF+, SDRplay RSP1A, RSP1/clone) when not explicitly forced
+        if self.native and not a.iq_file and not a.source_cmd and not a.soapysdr and not getattr(a, "airspyhf", False):
+            det = detect_sdr(self.decoder_version)
+            if det["kind"] == "soapysdr":
+                a.soapysdr = det["soapysdr"]
+                if getattr(a, "_rate_auto", False) or a.rate is None:
+                    a.rate = det["rate"]
+                if a.agc is None and det.get("agc"):
+                    a.agc = det["agc"]
+                if a.gain is None and det.get("gain") is not None:
+                    a.gain = det["gain"]
+                if not a.gain_elements and det.get("gain_elements"):
+                    a.gain_elements = det["gain_elements"]
+                if not a.soapy_settings and det.get("soapy_settings"):
+                    a.soapy_settings = det["soapy_settings"]
+                log("auto-detected SDR: %s (%s @ %d Hz)" % (det["label"], a.soapysdr, a.rate))
+        if a.rate is None:
+            a.rate = 2000000 if a.soapysdr else RATE
         self.stop = threading.Event()
         self.procs = []
-        self.status = {"version": self.version, "started": int(time.time()), "dumphfdl": self.dumphfdl,
-                       "dumphfdl_version": self.dumphfdl_version,
-                       "source": "file" if a.iq_file else ("cmd" if a.source_cmd else "airspyhf"),
-                       "mode": "file" if a.iq_file else ("auto" if a.band == "auto" else "fixed"),
-                       "restarts": 0, "pdus_total": 0}
-        self.lock = threading.Lock()
+        self.active_bands = {}   # band -> last unix time seen advertised in an SPDU
+        self.channel_stats = {}  # "%.1f" % freq_khz -> {noise_dbfs, power_dbfs, peak_dbfs}
+        self.auto_bands = [int(b) for b in a.bands.split(",")] if a.bands else list(DEFAULT_AUTO_BANDS)
+        self.control_path = os.path.join(a.archive, "receiver_control.json")
+        self._ctrl_t = self._read_control_t()
+        self._pending_ctrl = None
+        self.status = {
+            "version": self.version,
+            "started": int(time.time()),
+            "decoder": os.path.basename(self.decoder),
+            "decoder_path": self.decoder,
+            "decoder_version": self.decoder_version,
+            # legacy keys kept for compatibility
+            "dumphfdl": self.decoder,
+            "dumphfdl_version": self.decoder_version,
+            "source": ("file" if a.iq_file else ("cmd" if a.source_cmd else
+                       ("soapysdr (%s)" % a.soapysdr if a.soapysdr else
+                        ("airspyhf-direct" if self.native else "airspyhf")))),
+            "mode": "file" if a.iq_file else ("auto" if a.band == "auto" else "fixed"),
+            "auto_bands": self.auto_bands,
+            "restarts": 0,
+            "pdus_total": 0,
+        }
+        self.lock = threading.RLock()
 
-    # -- one run of source | dumphfdl on one band
+    def _read_control_t(self):
+        try:
+            with open(self.control_path) as f:
+                return float(json.load(f).get("t") or 0)
+        except (OSError, ValueError, TypeError):
+            return 0.0
+
+    def _poll_control(self):
+        """Check archive/receiver_control.json for a newer UI band/mode command."""
+        try:
+            with open(self.control_path) as f:
+                c = json.load(f)
+        except (OSError, ValueError):
+            return None
+        try:
+            t = float(c.get("t") or 0)
+        except (TypeError, ValueError):
+            return None
+        if t <= self._ctrl_t:
+            return None
+        self._ctrl_t = t
+        mode = c.get("mode")
+        if mode == "manual":
+            mode = "fixed"
+        if mode not in ("auto", "fixed"):
+            return None
+        band = c.get("band")
+        if mode == "fixed":
+            try:
+                band = int(band)
+            except (TypeError, ValueError):
+                return None
+            if band not in systable.CENTRES:
+                return None
+        else:
+            band = None
+        return {"mode": mode, "band": band}
+
+    def current_active_bands(self):
+        now = time.time()
+        with self.lock:
+            return [b for b, ts in self.active_bands.items() if now - ts <= ACTIVE_BAND_TTL]
+
+    # -- build command(s) for one band
     def command(self, centre, chans):
         a = self.a
         fmt = {"cf32": "CF32", "ci16": "CS16", "cs16": "CS16", "cu8": "CU8"}[a.format]
-        cmd = [self.dumphfdl, "--iq-file", a.iq_file or "-", "--sample-format", fmt,
-               "--sample-rate", str(a.rate), "--centerfreq", "%g" % centre,
-               "--system-table", a.system_table, "--utc",
-               "--output", "decoded:json:file:path=-"]
+        src = None
+        if self.native and a.soapysdr and not a.iq_file and not a.source_cmd:
+            # Direct SoapySDR streaming inside hfdl-rx (SDRplay RSP1A via SoapySDRPlay3, RSP1 via SoapyMiri, etc.)
+            cmd = [self.decoder, "--soapysdr", a.soapysdr,
+                   "--sample-rate", str(a.rate), "--centerfreq", "%g" % centre,
+                   "--system-table", a.system_table, "--utc",
+                   "--stats-interval", str(STATS_INTERVAL)]
+            if a.gain is not None:
+                cmd += ["--gain", "%g" % a.gain]
+            if a.gain_elements:
+                cmd += ["--gain-elements", a.gain_elements]
+            if a.bandwidth is not None:
+                cmd += ["--bandwidth", "%g" % a.bandwidth]
+            if a.antenna:
+                cmd += ["--antenna", a.antenna]
+            if a.soapy_settings:
+                cmd += ["--soapy-settings", a.soapy_settings]
+            if a.ppm is not None:
+                cmd += ["--ppm", "%g" % a.ppm]
+            if a.agc:
+                cmd += ["--agc", a.agc]
+        elif self.native and not a.iq_file and not a.source_cmd:
+            # Direct libairspyhf streaming inside hfdl-rx (single process, zero pipe teardown race)
+            cmd = [self.decoder, "--airspyhf",
+                   "--sample-rate", str(a.rate), "--centerfreq", "%g" % centre,
+                   "--system-table", a.system_table, "--utc",
+                   "--stats-interval", str(STATS_INTERVAL)]
+            if a.serial:
+                cmd += ["--serial", a.serial]
+            if a.lna:
+                cmd += ["--lna"]
+            if a.agc:
+                cmd += ["--agc", a.agc]
+            if a.attenuation is not None:
+                cmd += ["--attenuation", str(a.attenuation)]
+        else:
+            cmd = [self.decoder, "--iq-file", a.iq_file or "-", "--sample-format", fmt,
+                   "--sample-rate", str(a.rate), "--centerfreq", "%g" % centre,
+                   "--system-table", a.system_table, "--utc",
+                   "--output", "decoded:json:file:path=-"]
+            if self.native and not a.iq_file:
+                cmd += ["--stats-interval", str(STATS_INTERVAL)]
+            if not a.iq_file:
+                if a.source_cmd:
+                    src = shlex.split(a.source_cmd.format(freq_mhz="%.6f" % (centre / 1000),
+                                                          freq_khz="%g" % centre,
+                                                          freq_hz=int(round(centre * 1000)), rate=a.rate))
+                else:
+                    src = ["airspyhf_rx", "-f", "%.6f" % (centre / 1000), "-a", str(a.rate), "-r", "stdout"]
+                    if a.serial:
+                        src += ["-s", a.serial]
+                    if a.lna:
+                        src += ["-m", "on"]
+                    if a.agc:
+                        src += ["-g", a.agc]
+                    if a.attenuation is not None:
+                        src += ["-t", str(a.attenuation)]
         if a.station_id:
             cmd += ["--station-id", a.station_id]
         if a.debug:
             cmd += ["--output-corrupted-pdus"]
+        if a.verbose and self.native:
+            cmd += ["--verbose"]
         cmd += ["%g" % f for f in chans]
-        src = None
-        if not a.iq_file:
-            if a.source_cmd:
-                src = shlex.split(a.source_cmd.format(freq_mhz="%.6f" % (centre / 1000), freq_khz="%g" % centre,
-                                                      freq_hz=int(round(centre * 1000)), rate=a.rate))
-            else:
-                src = ["airspyhf_rx", "-f", "%.6f" % (centre / 1000), "-a", str(a.rate), "-r", "stdout"]
-                if a.serial:
-                    src += ["-s", a.serial]
-                if a.lna:
-                    src += ["-m", "on"]
-                if a.agc:
-                    src += ["-g", a.agc]
-                if a.attenuation is not None:
-                    src += ["-t", str(a.attenuation)]
         return src, cmd
 
     def mark(self, kind, band, centre, chans, **extra):
         t = time.time()
-        rec = {"receiver": dict({"t": round(t, 3), "event": kind, "band": band, "centre_khz": centre,
-                                 "channels": chans, "rate": self.a.rate, "station_id": self.a.station_id or None,
-                                 "version": self.version, "dumphfdl_version": self.dumphfdl_version}, **extra)}
-        self.archive.write(json.dumps(rec, separators=(",", ":")), t)
+        with self.lock:
+            noise_map = {k: round(v["noise_dbfs"], 1) for k, v in self.channel_stats.items()
+                         if v.get("noise_dbfs") is not None}
+        payload = {"t": round(t, 3), "event": kind, "band": band, "centre_khz": centre,
+                   "channels": chans, "rate": self.a.rate, "station_id": self.a.station_id or None,
+                   "version": self.version, "decoder": os.path.basename(self.decoder),
+                   "decoder_version": self.decoder_version, "dumphfdl_version": self.decoder_version}
+        if noise_map:
+            payload["noise_dbfs"] = noise_map
+        payload.update(extra)
+        self.archive.write(json.dumps({"receiver": payload}, separators=(",", ":")), t)
 
-    def run_band(self, band, centre, chans, seconds, decide=None):
+    def run_band(self, band, centre, chans, seconds, decide=None, probe_secs=0):
         """Decode one band until stopped or the input ends, or, with `seconds`,
-        in dwells of that long. At the end of each dwell decide(pdus, secs, hour)
-        names the next band: the same one keeps dumphfdl running into another
-        dwell, any other ends this run. Returns (PDUs decoded, the next band or
-        None if the run ended any other way)."""
+        in dwells of that long. If `probe_secs` > 0 and 0 PDUs arrive by then,
+        cut the dwell short so closed bands don't waste a full 15 min dwell."""
         src_cmd, dec_cmd = self.command(centre, chans)
         log("band %s: centre %g kHz, %d channels: %s" % (band, centre, len(chans), " ".join("%g" % c for c in chans)))
         src = None
@@ -305,35 +519,79 @@ class Receiver:
                 self._kill(src)
             return -1, None
         if src:
-            src.stdout.close()      # dumphfdl holds it now
+            src.stdout.close()
         self.procs = [p for p in (src, dec) if p]
-        threading.Thread(target=self._drain, args=(dec.stderr, "dumphfdl"), daemon=True).start()
+        dec_name = os.path.basename(dec_cmd[0])
+        threading.Thread(target=self._drain, args=(dec.stderr, dec_name), daemon=True).start()
         if src:
             threading.Thread(target=self._drain, args=(src.stderr, os.path.basename(src_cmd[0])), daemon=True).start()
         t0 = time.time()
+        active_now = sorted(self.current_active_bands())
         with self.lock:
+            self.channel_stats = {}
             self.status.update(band=band, centre_khz=centre, channels=chans, since=int(t0),
-                               pdus_band=0, last_pdu=None, last_squitter={}, heard_gs={})
+                               dwell_ends=int(t0 + seconds) if seconds else None,
+                               band_reason=self.history.reason or None,
+                               pdus_band=0, last_pdu=None, last_squitter={}, heard_gs={},
+                               channel_stats={}, active_bands=active_now)
         self.mark("start", band, centre, chans)
         self.write_status(force=True)
         n = 0
         last_beat = t0
-        dwell = {"t0": t0, "n0": 0, "hour": time.gmtime(t0).tm_hour, "next": None}
+        dwell = {"t0": t0, "n0": 0, "hour": time.gmtime(t0).tm_hour, "next": None, "locked": False}
 
         def watchdog():
+            nonlocal last_beat
             while not self.stop.is_set() and dec.poll() is None:
-                if seconds and time.time() >= dwell["t0"] + seconds:
-                    now = time.time()
-                    nxt = decide(n - dwell["n0"], now - dwell["t0"], dwell["hour"]) if decide else None
+                now = time.time()
+                ctrl = self._poll_control() if not self.a.iq_file else None
+                if ctrl:
+                    if ctrl["mode"] == "fixed" and ctrl["band"] == band and seconds and not dwell["locked"]:
+                        dwell["locked"] = True
+                        with self.lock:
+                            self.status["mode"] = "fixed"
+                            self.status["dwell_ends"] = None
+                            self.status["band_reason"] = "manual"
+                        self.history.reason = "manual"
+                        self.write_status(force=True)
+                        log("control: locked on band %s (manual)" % band)
+                    elif ctrl["mode"] == "fixed" and ctrl["band"] == band and not seconds:
+                        with self.lock:
+                            self.status["mode"] = "fixed"
+                            self.status["band_reason"] = "manual"
+                        self.write_status(force=True)
+                    else:
+                        self._pending_ctrl = ctrl
+                        dwell["next"] = band
+                        log("control: switching to %s" %
+                            ("auto" if ctrl["mode"] == "auto" else "band %s (manual)" % ctrl["band"]))
+                        break
+                # Fast-probe early exit when a band produces 0 PDUs
+                if seconds and not dwell["locked"] and probe_secs and probe_secs < seconds \
+                        and (n - dwell["n0"]) == 0 and now >= dwell["t0"] + probe_secs:
+                    nxt = decide(0, now - dwell["t0"], dwell["hour"], early=True) if decide else None
                     if nxt is None or nxt == band:
                         dwell.update(t0=now, n0=n, hour=time.gmtime(now).tm_hour)
+                        with self.lock:
+                            self.status["dwell_ends"] = int(now + seconds)
                     else:
                         dwell["next"] = nxt
                         break
+                elif seconds and not dwell["locked"] and now >= dwell["t0"] + seconds:
+                    nxt = decide(n - dwell["n0"], now - dwell["t0"], dwell["hour"], early=False) if decide else None
+                    if nxt is None or nxt == band:
+                        dwell.update(t0=now, n0=n, hour=time.gmtime(now).tm_hour)
+                        with self.lock:
+                            self.status["dwell_ends"] = int(now + seconds)
+                            self.status["band_reason"] = self.history.reason or None
+                    else:
+                        dwell["next"] = nxt
+                        break
+                if now - last_beat >= HEARTBEAT and not self.a.iq_file:
+                    self.mark("heartbeat", band, centre, chans, pdus=n)
+                    last_beat = now
                 self.write_status()
                 time.sleep(0.5)
-            # dumphfdl first: stopped by SIGTERM it shuts down cleanly, but input
-            # ending under it mid-run (the source killed first) can crash it
             for p in reversed(self.procs):
                 self._kill(p)
         threading.Thread(target=watchdog, daemon=True).start()
@@ -343,8 +601,15 @@ class Receiver:
             if not line.startswith("{"):
                 continue
             try:
-                h = json.loads(line).get("hfdl") or {}
+                obj = json.loads(line)
             except ValueError:
+                continue
+            if "hfdl_stats" in obj:
+                self._note_stats(obj["hfdl_stats"])
+                self.write_status()
+                continue
+            h = obj.get("hfdl")
+            if not h:
                 continue
             t = (h.get("t") or {}).get("sec") or time.time()
             self.archive.write(line, t)
@@ -360,12 +625,23 @@ class Receiver:
         rc = dec.wait()
         if not self.a.iq_file:
             self.mark("stop", band, centre, chans, pdus=n, seconds=round(time.time() - t0))
-        asked = self.stop.is_set() or dwell["next"] is not None     # we stopped it
+        asked = self.stop.is_set() or dwell["next"] is not None
         if src and not asked and src.poll() not in (0, None, -signal.SIGTERM, -signal.SIGKILL):
             log("%s exited with status %s" % (src_cmd[0], src.returncode))
         if rc not in (0, -signal.SIGTERM, -signal.SIGKILL):
-            log("dumphfdl %s with status %s" % ("crashed while stopping" if asked else "exited", rc))
+            log("%s %s with status %s" % (dec_name, "crashed while stopping" if asked else "exited", rc))
         return n, dwell["next"]
+
+    def _note_stats(self, st):
+        with self.lock:
+            for ch in st.get("channels") or []:
+                key = "%.1f" % float(ch["freq_khz"])
+                self.channel_stats[key] = {
+                    "noise_dbfs": round(float(ch["noise_dbfs"]), 1),
+                    "power_dbfs": round(float(ch["power_dbfs"]), 1),
+                    "peak_dbfs": round(float(ch["peak_dbfs"]), 1),
+                }
+            self.status["channel_stats"] = dict(self.channel_stats)
 
     def note(self, h, t):
         with self.lock:
@@ -379,13 +655,21 @@ class Receiver:
                 s["heard_gs"]["%d" % src["id"]] = {"t": int(t), "freq_khz": (h.get("freq") or 0) / 1000}
                 if sp and not sp.get("err"):
                     s["last_squitter"]["%d" % src["id"]] = int(t)
+                    # Record active bands advertised across the global network by this squitter
+                    for gs_entry in sp.get("gs_status") or []:
+                        for f in gs_entry.get("freqs") or []:
+                            fk = f.get("freq")
+                            if fk:
+                                self.active_bands[systable.band_of(float(fk))] = int(t)
+                    s["active_bands"] = sorted(b for b, ts in self.active_bands.items()
+                                               if t - ts <= ACTIVE_BAND_TTL)
 
     def write_status(self, force=False):
         now = time.time()
         if not force and now - self.status.get("written", 0) < 5:
             return
         p = os.path.join(self.a.archive, "receiver.json")
-        with self.lock:   # two threads write it: one at a time through the .tmp
+        with self.lock:
             self.status["written"] = int(now)
             body = json.dumps(self.status, separators=(",", ":"))
             try:
@@ -409,14 +693,20 @@ class Receiver:
             try:
                 os.killpg(p.pid, signal.SIGTERM)
             except OSError:
-                pass
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
             try:
                 p.wait(5)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(p.pid, signal.SIGKILL)
                 except OSError:
-                    pass
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
 
     # -- the loop
     def run(self):
@@ -429,43 +719,70 @@ class Receiver:
             self.write_status(force=True)
             return 0
 
-        def decide(n, secs, hour):
-            """The end of a dwell: score it, and name the band for the next."""
-            rate = n / (secs / 60)
+        def decide(n, secs, hour, early=False):
+            """The end of a dwell (or early quiet probe): score it and pick next band."""
+            rate = n / max(secs / 60.0, 0.01)
             self.history.add(band, hour, rate)
-            nxt = self.history.choose(bands, time.gmtime().tm_hour)
-            log("band %s: %d PDUs in %.0f min (%.2f/min); %s (%s)"
-                % (band, n, secs / 60, rate, "staying" if nxt == band else "next: band %s" % nxt,
+            nxt = self.history.choose(auto_bands, time.gmtime().tm_hour, active_bands=self.current_active_bands())
+            tag = "quiet probe" if early else "dwell"
+            log("band %s (%s): %d PDUs in %.1f min (%.2f/min); %s (%s)"
+                % (band, tag, n, secs / 60, rate, "staying" if nxt == band else "next: band %s" % nxt,
                    self.history.reason))
             return nxt
-        if a.band == "auto":
-            bands = [int(b) for b in a.bands.split(",")] if a.bands else DEFAULT_AUTO_BANDS
-        else:
-            bands = [int(a.band)]
-        for b in bands:
+
+        auto_bands = list(self.auto_bands)
+        for b in auto_bands:
             if b not in systable.CENTRES:
                 sys.exit("hfdl-receiver: no band %s (try --list-bands)" % b)
-        band = bands[0] if len(bands) == 1 else self.history.choose(bands, time.gmtime().tm_hour)
+        if a.band == "auto":
+            mode = "auto"
+            fixed_band = None
+            band = auto_bands[0] if len(auto_bands) == 1 else self.history.choose(auto_bands, time.gmtime().tm_hour)
+        else:
+            mode = "fixed"
+            fixed_band = int(a.band)
+            if fixed_band not in systable.CENTRES:
+                sys.exit("hfdl-receiver: no band %s (try --list-bands)" % fixed_band)
+            band = fixed_band
         failures = 0
         while not self.stop.is_set():
-            centre, chans = systable.plan(self.table, band, a.centre if len(bands) == 1 else None)
-            if a.channels and len(bands) == 1:
+            use_cli_custom = (mode == "fixed" and fixed_band is not None and band == fixed_band)
+            hw = systable.HALF_WIDTH if a.rate == RATE else min(a.rate / 2000.0 * 0.85, 380.0)
+            centre, chans = systable.plan(self.table, band, a.centre if use_cli_custom else None, half_width=hw)
+            if a.channels and use_cli_custom:
                 chans = [float(x) for x in a.channels.split(",")]
-            dwell = a.dwell * 60 if len(bands) > 1 else None
+            is_auto = (mode == "auto" and len(auto_bands) > 1)
+            with self.lock:
+                self.status["mode"] = "auto" if is_auto else "fixed"
+            dwell = a.dwell * 60 if is_auto else None
+            probe = (a.probe_mins * 60) if (dwell and a.probe_mins > 0 and a.probe_mins * 60 < dwell) else 0
             t0 = time.time()
-            n, nxt = self.run_band(band, centre, chans, dwell, decide if dwell else None)
+            n, nxt = self.run_band(band, centre, chans, dwell, decide if dwell else None, probe_secs=probe)
             took = time.time() - t0
             self.write_status(force=True)
             if self.stop.is_set():
                 break
-            if nxt is not None:
-                band = nxt          # auto chose another band
+            if self.status.get("mode") == "fixed" and self._pending_ctrl is None:
+                mode = "fixed"
+            ctrl = self._pending_ctrl
+            if ctrl is not None:
+                self._pending_ctrl = None
+                mode = ctrl["mode"]
+                if mode == "fixed":
+                    band = ctrl["band"]
+                    self.history.reason = "manual"
+                else:
+                    band = self.history.choose(auto_bands, time.gmtime().tm_hour,
+                                               active_bands=self.current_active_bands())
                 failures = 0
                 continue
-            # the source or the decoder ended by itself
+            if nxt is not None:
+                band = nxt
+                failures = 0
+                continue
             self.status["restarts"] += 1
             if n < 0 or took < 60:
-                failures += 1       # at once: wait, longer each time
+                failures += 1
                 wait = min(300, 10 * 2 ** min(failures - 1, 5))
                 log("the band ran %d s; starting again in %d s" % (took, wait))
                 self.stop.wait(wait)
@@ -481,29 +798,43 @@ def main():
     ap.add_argument("--bands", default="", help="the bands auto chooses among, e.g. 21,17,13,11 (default %s)"
                     % ",".join(map(str, DEFAULT_AUTO_BANDS)))
     ap.add_argument("--dwell", type=float, default=15, help="minutes on a band before auto chooses again (default 15)")
+    ap.add_argument("--probe-mins", type=float, default=2.5,
+                    help="fast-probe early exit after N quiet minutes (0 = disable, default 2.5)")
     ap.add_argument("--centre", "--center", type=float, default=None, help="centre in kHz (default: the band plan's)")
     ap.add_argument("--channels", default="", help="channels in kHz, comma-separated (default: every system-table "
                     "frequency in the window)")
     ap.add_argument("--archive", default=os.path.join(HERE, "archive"))
-    ap.add_argument("--udp", action="append", default=[], help="HOST:PORT for dumphfdl JSON (repeatable)")
-    ap.add_argument("--station-id", default="", help="station id in the JSON (dumphfdl --station-id)")
+    ap.add_argument("--udp", action="append", default=[], help="HOST:PORT for HFDL JSON (repeatable)")
+    ap.add_argument("--station-id", default="", help="station id in the JSON")
     ap.add_argument("--system-table", default=os.path.abspath(systable.DEFAULT_PATH))
-    ap.add_argument("--dumphfdl", default="", help="path to dumphfdl (default: $DUMPHFDL, PATH, ~/hfdl-tools/bin)")
+    ap.add_argument("--decoder", default="", help="path to HFDL decoder (default: decoder/hfdl-rx)")
+    ap.add_argument("--dumphfdl", default="", help="alias for --decoder")
+    ap.add_argument("--airspyhf", action="store_true", help="Force Airspy HF+ backend (otherwise auto-detected)")
     ap.add_argument("--serial", default="", help="Airspy HF+ serial number")
     ap.add_argument("--lna", action="store_true", help="HF+ preamplifier on")
-    ap.add_argument("--agc", choices=["on", "off"], default=None, help="HF+ AGC")
+    ap.add_argument("--agc", choices=["on", "off"], default=None, help="AGC setting (HF+ or SoapySDR)")
     ap.add_argument("--attenuation", type=int, default=None, help="HF+ attenuator 0..8 (6 dB steps)")
+    ap.add_argument("--soapysdr", default="", help="SoapySDR device args (e.g. driver=sdrplay for RSP1A, driver=miri for RSP1)")
+    ap.add_argument("--gain", type=float, default=None, help="SoapySDR overall RX gain in dB")
+    ap.add_argument("--gain-elements", default="", help="SoapySDR per-stage gains (e.g. RFGR=0,IFGR=40)")
+    ap.add_argument("--bandwidth", type=float, default=None, help="SoapySDR analog IF bandwidth in Hz")
+    ap.add_argument("--antenna", default="", help="SoapySDR RX antenna port")
+    ap.add_argument("--soapy-settings", default="", help="SoapySDR device settings (e.g. rfnotch_ctrl=true,dabnotch_ctrl=true)")
+    ap.add_argument("--ppm", type=float, default=None, help="Frequency correction in ppm (SoapySDR)")
     ap.add_argument("--source-cmd", default="", help="another IQ source: a command writing IQ to stdout, with "
                     "{freq_mhz} {freq_khz} {freq_hz} {rate} filled in; give --rate and --format to match")
     ap.add_argument("--iq-file", default="", help="decode a recording instead (give --centre and --rate)")
-    ap.add_argument("--rate", type=int, default=RATE, help="sample rate (default 768000)")
+    ap.add_argument("--rate", type=int, default=None, help="sample rate in Hz (default 768000 for HF+, 2000000 for SoapySDR)")
     ap.add_argument("--format", default="cf32", choices=["cf32", "ci16", "cs16", "cu8"])
     ap.add_argument("--debug", action="store_true", help="also archive PDUs that failed CRC "
                     "(the evidence that a quiet band is open but weak)")
     ap.add_argument("--list-bands", action="store_true")
-    ap.add_argument("-v", "--verbose", action="store_true", help="log dumphfdl's and the source's own messages")
+    ap.add_argument("-v", "--verbose", action="store_true", help="log decoder and source messages")
     ap.add_argument("--version", action="store_true")
     a = ap.parse_args()
+    a._rate_auto = (a.rate is None)
+    if a.rate is None:
+        a.rate = 2000000 if a.soapysdr else RATE
     if a.version:
         print("hfdl-receiver", version())
         return 0
@@ -526,11 +857,12 @@ def main():
             Receiver._kill(p)
     signal.signal(signal.SIGTERM, bye)
     signal.signal(signal.SIGINT, bye)
-    log("hfdl-receiver %s: dumphfdl %s (%s), archive %s" % (r.version, r.dumphfdl_version, r.dumphfdl, a.archive))
+    log("hfdl-receiver %s: %s %s (%s), archive %s"
+        % (r.version, os.path.basename(r.decoder), r.decoder_version, r.decoder, a.archive))
     try:
         return r.run()
     finally:
-        for p in reversed(r.procs):     # never leave the radio held
+        for p in reversed(r.procs):
             Receiver._kill(p)
 
 

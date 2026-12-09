@@ -129,6 +129,11 @@ class Receiver(unittest.TestCase):
             self.assertIn("--soapy-settings", cmd)
             self.assertIn("rfnotch_ctrl=true,dabnotch_ctrl=true", cmd)
             self.assertEqual(r.status["source"], "soapysdr (driver=sdrplay)")
+            Args.serial = "2203012345"
+            r2 = hfdl_receiver.Receiver(Args())
+            src, cmd = r2.command(13297.0, [13276.0, 13312.0])
+            self.assertIn("driver=sdrplay,serial=2203012345", cmd)
+            self.assertNotIn("--serial", cmd)
         finally:
             shutil.rmtree(d)
 
@@ -136,14 +141,68 @@ class Receiver(unittest.TestCase):
         v = "0.2.0 (libacars 2.2.1, airspyhf, soapysdr)"
         hf = hfdl_receiver.detect_sdr(v, usb_ids={"03eb:800c"})
         self.assertEqual((hf["kind"], hf["rate"]), ("airspyhf", 768000))
+        # Not enumerated: USB ids guess. RSP1A -> SDRplay API
         rsp1a = hfdl_receiver.detect_sdr(v, usb_ids={"1df7:3000"})
         self.assertEqual((rsp1a["kind"], rsp1a["soapysdr"], rsp1a["rate"]), ("soapysdr", "driver=sdrplay", 2000000))
         self.assertEqual(rsp1a["gain_elements"], "RFGR=0")
+        self.assertEqual(rsp1a["agc"], "on")
+        # 1df7:2500 not enumerated at all -> SoapyMiri; enumerated with nothing found -> SDRplay API
         rsp1 = hfdl_receiver.detect_sdr(v, usb_ids={"1df7:2500"})
         self.assertEqual((rsp1["kind"], rsp1["soapysdr"], rsp1["gain"]), ("soapysdr", "driver=miri", 8.0))
+        rsp1_api = hfdl_receiver.detect_sdr(v, usb_ids={"1df7:2500"}, soapy_devices=[])
+        self.assertEqual(rsp1_api["soapysdr"], "driver=sdrplay")
         # Soapy-only build (no libairspyhf, e.g. RSP1A-only machine) defaults to sdrplay
         soapy_only = hfdl_receiver.detect_sdr("0.2.0 (libacars 2.2.1, soapysdr)", usb_ids=set())
         self.assertEqual((soapy_only["kind"], soapy_only["soapysdr"]), ("soapysdr", "driver=sdrplay"))
+
+    def test_auto_detect_from_soapy_enumeration(self):
+        v = "0.2.0 (libacars 2.2.1, airspyhf, soapysdr)"
+        audio = {"driver": "audio", "label": "Built-in Audio"}
+        miri = {"driver": "miri", "label": "Mirics MSi2500"}
+        rsp1a = {"driver": "sdrplay", "label": "SDRplay Dev0 RSP1A 2203012345", "serial": "2203012345"}
+        rsp1a_b = {"driver": "sdrplay", "label": "SDRplay Dev1 RSP1A 2203099999", "serial": "2203099999"}
+        rtl = {"driver": "rtlsdr", "label": "Generic RTL2832U", "serial": "00000001"}
+        remote = {"driver": "sdrplay", "remote": "tcp://10.0.0.2:55132", "serial": "1"}
+        det = lambda devs, ids=(), serial="": hfdl_receiver.detect_sdr(v, usb_ids=set(ids), soapy_devices=devs, serial=serial)
+        # The SDRplay API wins over SoapyMiri for the same radio, and over sound cards
+        d = det([audio, miri, rsp1a], ids={"1df7:3000"})
+        self.assertEqual((d["soapysdr"], d["agc"], d["gain_elements"]), ("driver=sdrplay", "on", "RFGR=0"))
+        self.assertIn("RSP1A", d["label"])
+        # A clone seen only by SoapyMiri still works (FM-only hardware, but selected)
+        self.assertEqual(det([audio, miri], ids={"1df7:2500"})["soapysdr"], "driver=miri")
+        # Any other SoapySDR radio is used generically, before SoapyMiri
+        d = det([miri, rtl])
+        self.assertEqual((d["soapysdr"], d["agc"], d["rate"]), ("driver=rtlsdr", "on", 2000000))
+        # Sound cards and radios on other machines are never auto-selected
+        self.assertEqual(det([audio, remote], ids=set())["label"], "Airspy HF+ (default)")
+        # The HF+ keeps its native backend even when SoapySDR sees radios too
+        self.assertEqual(det([rsp1a], ids={"03eb:800c", "1df7:3000"})["kind"], "airspyhf")
+        # ... unless --serial names the SoapySDR radio
+        self.assertEqual(det([rsp1a], ids={"03eb:800c", "1df7:3000"}, serial="2203012345")["kind"], "soapysdr")
+        # --serial picks among several radios; an unknown serial falls back to the USB guess
+        self.assertIn("2203099999", det([rsp1a, rsp1a_b], serial="2203099999")["label"])
+        self.assertEqual(det([rtl], ids={"1df7:3000"}, serial="nope")["soapysdr"], "driver=sdrplay")
+
+    def test_soapy_device_list_and_serial_args(self):
+        self.assertEqual(hfdl_receiver.parse_soapy_line("driver=sdrplay,label=SDRplay Dev0 RSP1A 22,serial=22\n"),
+                         {"driver": "sdrplay", "label": "SDRplay Dev0 RSP1A 22", "serial": "22"})
+        self.assertEqual(hfdl_receiver.with_serial("driver=sdrplay", "22"), "driver=sdrplay,serial=22")
+        self.assertEqual(hfdl_receiver.with_serial("driver=sdrplay,serial=7", "22"), "driver=sdrplay,serial=7")
+        self.assertEqual(hfdl_receiver.with_serial("driver=sdrplay", ""), "driver=sdrplay")
+        d = tempfile.mkdtemp()
+        try:
+            fake = os.path.join(d, "hfdl-rx")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\n[ \"$1\" = --list-devices ] || exit 2\n"
+                        "echo '[INFO] noise on stdout from a module'\n"
+                        "echo 'default_input=True,driver=audio,label=Built-in Audio'\n"
+                        "echo 'driver=sdrplay,label=SDRplay Dev0 RSP1A 22,serial=22'\n")
+            os.chmod(fake, 0o755)
+            devs = hfdl_receiver.list_soapy_devices(fake)
+            self.assertEqual([x["driver"] for x in devs], ["audio", "sdrplay"])
+            self.assertEqual(hfdl_receiver.list_soapy_devices(os.path.join(d, "missing")), [])
+        finally:
+            shutil.rmtree(d)
 
     def test_band_history_prefers_squitter_active_bands(self):
         d = tempfile.mkdtemp()

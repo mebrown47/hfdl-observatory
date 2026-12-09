@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <complex.h>
+#include <stdio.h>
 
 typedef enum {
     HFDL_FMT_CF32 = 0,
@@ -50,5 +51,15 @@ typedef void (*hfdl_iq_cb_t)(const float complex *iq, size_t n_samples,
 /* Run blocking IQ capture/read loop until EOF or *stop_flag becomes non-zero. Returns 0 on clean exit. */
 int hfdl_sdr_run(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
                  hfdl_iq_cb_t cb, void *user_ctx);
+
+/*
+ * SoapySDR device discovery. hfdl_soapy_list prints one line per device found
+ * (its enumeration args, "key=value,key=value") and returns how many, or -1 when
+ * built without SoapySDR. hfdl_soapy_probe opens each device matching args (all
+ * devices when args is empty) and prints what it offers; returns 0 if at least
+ * one opened. Probing opens the radio: not while another program streams from it.
+ */
+int hfdl_soapy_list(const char *args, FILE *out);
+int hfdl_soapy_probe(const char *args, FILE *out);
 
 #endif /* HFDL_SDR_H */

@@ -21,9 +21,18 @@
 #endif
 
 #ifdef HAVE_SOAPYSDR
+#define HFDL_SOAPY_STALL_SEC 10
 #include <SoapySDR/Device.h>
 #include <SoapySDR/Formats.h>
 #include <SoapySDR/Errors.h>
+#endif
+
+#ifdef HAVE_SOAPYSDR
+static double now_mono_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 #endif
 
 static double now_utc_sec(void) {
@@ -291,6 +300,15 @@ static int run_soapysdr(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
         return 1;
     }
 
+    /*
+     * Stall watchdog: readStream timeouts are retried, but if the device sends
+     * nothing at all for HFDL_SOAPY_STALL_SEC (driver service hung, radio gone
+     * from USB), exit non-zero so the caller restarts us instead of sitting silent.
+     * An overflow means samples are flowing, so it counts as alive.
+     */
+    double last_alive = now_mono_sec();
+    int ret = 0;
+
     /* Discard ~0.25 s so tuner PLL and AGC settle */
     size_t skip = (size_t)(actual_rate * 0.25);
     int consec_errs = 0;
@@ -300,19 +318,22 @@ static int run_soapysdr(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
         long long time_ns = 0;
         size_t want = (skip < chunk) ? skip : chunk;
         int r = SoapySDRDevice_readStream(dev, rx, buffs, want, &flags, &time_ns, 250000);
-        if (r > 0) {
-            skip = ((size_t)r >= skip) ? 0 : (skip - (size_t)r);
+        if (r > 0 || r == SOAPY_SDR_OVERFLOW) {
+            if (r > 0) skip = ((size_t)r >= skip) ? 0 : (skip - (size_t)r);
             consec_errs = 0;
-        } else if (r == SOAPY_SDR_TIMEOUT || r == SOAPY_SDR_OVERFLOW) {
-            continue;
-        } else if (++consec_errs > 20) {
+            last_alive = now_mono_sec();
+        } else if (r != SOAPY_SDR_TIMEOUT && ++consec_errs > 20) {
+            break;
+        }
+        if (now_mono_sec() - last_alive > HFDL_SOAPY_STALL_SEC) {
+            fprintf(stderr, "hfdl-rx: soapysdr sent no samples for %d s; giving up\n", HFDL_SOAPY_STALL_SEC);
+            ret = 1;
             break;
         }
     }
 
-    int ret = 0;
     consec_errs = 0;
-    while (!*stop_flag) {
+    while (!*stop_flag && ret == 0) {
         void *buffs[] = { buf };
         int flags = 0;
         long long time_ns = 0;
@@ -322,15 +343,21 @@ static int run_soapysdr(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
             double t_start = t_end - (double)r / actual_rate;
             cb(buf, (size_t)r, t_start, user_ctx);
             consec_errs = 0;
-        } else if (r == SOAPY_SDR_TIMEOUT || r == SOAPY_SDR_OVERFLOW) {
-            continue;
-        } else {
+            last_alive = now_mono_sec();
+        } else if (r == SOAPY_SDR_OVERFLOW) {
+            last_alive = now_mono_sec();
+        } else if (r != SOAPY_SDR_TIMEOUT) {
             if (++consec_errs > 25) {
                 fprintf(stderr, "hfdl-rx: soapysdr readStream fatal error %d (%s)\n",
                         r, SoapySDR_errToStr(r));
                 ret = 1;
                 break;
             }
+        }
+        if (now_mono_sec() - last_alive > HFDL_SOAPY_STALL_SEC) {
+            fprintf(stderr, "hfdl-rx: soapysdr sent no samples for %d s; giving up\n", HFDL_SOAPY_STALL_SEC);
+            ret = 1;
+            break;
         }
     }
 
@@ -339,6 +366,113 @@ static int run_soapysdr(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
     SoapySDRDevice_closeStream(dev, rx);
     SoapySDRDevice_unmake(dev);
     return ret;
+}
+#endif /* HAVE_SOAPYSDR */
+
+#ifdef HAVE_SOAPYSDR
+/* One-line, comma-separated form of enumeration args, values with commas or '=' quoted out */
+static void print_kwargs_line(const SoapySDRKwargs *kw, FILE *out) {
+    for (size_t i = 0; i < kw->size; i++) {
+        const char *v = kw->vals[i] ? kw->vals[i] : "";
+        fprintf(out, "%s%s=", i ? "," : "", kw->keys[i]);
+        for (const char *c = v; *c; c++) fputc((*c == ',' || *c == '\n') ? ' ' : *c, out);
+    }
+    fputc('\n', out);
+}
+
+int hfdl_soapy_list(const char *args, FILE *out) {
+    size_t n = 0;
+    SoapySDRKwargs *list = SoapySDRDevice_enumerateStrArgs(args ? args : "", &n);
+    for (size_t i = 0; i < n; i++) print_kwargs_line(&list[i], out);
+    SoapySDRKwargsList_clear(list, n);
+    return (int)n;
+}
+
+static void print_ranges(FILE *out, const char *label, SoapySDRRange *r, size_t n, double scale, const char *unit) {
+    fprintf(out, "  %-16s", label);
+    if (!n) fprintf(out, " (none reported)");
+    for (size_t i = 0; i < n; i++) {
+        if (r[i].minimum == r[i].maximum) fprintf(out, "%s %g", i ? "," : "", r[i].minimum / scale);
+        else fprintf(out, "%s %g-%g", i ? "," : "", r[i].minimum / scale, r[i].maximum / scale);
+    }
+    fprintf(out, " %s\n", unit);
+}
+
+static void probe_one(const SoapySDRKwargs *enum_args, FILE *out) {
+    char *as = SoapySDRKwargs_toString(enum_args);
+    fprintf(out, "device: %s\n", as ? as : "?");
+    SoapySDRDevice *dev = SoapySDRDevice_make(enum_args);
+    if (!dev) {
+        fprintf(out, "  cannot open: %s\n  (another program using it? stop hfdl-receiver first)\n\n",
+                SoapySDRDevice_lastError());
+        free(as);
+        return;
+    }
+    free(as);
+    char *drv = SoapySDRDevice_getDriverKey(dev), *hw = SoapySDRDevice_getHardwareKey(dev);
+    fprintf(out, "  driver          %s\n  hardware        %s\n", drv ? drv : "?", hw ? hw : "?");
+    free(drv); free(hw);
+    SoapySDRKwargs info = SoapySDRDevice_getHardwareInfo(dev);
+    for (size_t i = 0; i < info.size; i++) fprintf(out, "  info            %s=%s\n", info.keys[i], info.vals[i]);
+    SoapySDRKwargs_clear(&info);
+    fprintf(out, "  rx channels     %zu\n", SoapySDRDevice_getNumChannels(dev, SOAPY_SDR_RX));
+
+    size_t n = 0;
+    char **ants = SoapySDRDevice_listAntennas(dev, SOAPY_SDR_RX, 0, &n);
+    fprintf(out, "  antennas       ");
+    for (size_t i = 0; i < n; i++) fprintf(out, " %s", ants[i]);
+    fprintf(out, "\n");
+    SoapySDRStrings_clear(&ants, n);
+
+    SoapySDRRange *r = SoapySDRDevice_getFrequencyRange(dev, SOAPY_SDR_RX, 0, &n);
+    print_ranges(out, "frequency", r, n, 1e6, "MHz");
+    free(r);
+    r = SoapySDRDevice_getSampleRateRange(dev, SOAPY_SDR_RX, 0, &n);
+    print_ranges(out, "sample rates", r, n, 1e6, "MS/s");
+    free(r);
+    r = SoapySDRDevice_getBandwidthRange(dev, SOAPY_SDR_RX, 0, &n);
+    print_ranges(out, "IF bandwidths", r, n, 1e3, "kHz");
+    free(r);
+
+    fprintf(out, "  agc             %s\n", SoapySDRDevice_hasGainMode(dev, SOAPY_SDR_RX, 0) ? "yes" : "no");
+    SoapySDRRange g = SoapySDRDevice_getGainRange(dev, SOAPY_SDR_RX, 0);
+    fprintf(out, "  gain (overall)  %g-%g dB\n", g.minimum, g.maximum);
+    char **gains = SoapySDRDevice_listGains(dev, SOAPY_SDR_RX, 0, &n);
+    for (size_t i = 0; i < n; i++) {
+        SoapySDRRange e = SoapySDRDevice_getGainElementRange(dev, SOAPY_SDR_RX, 0, gains[i]);
+        fprintf(out, "  gain element    %s %g-%g\n", gains[i], e.minimum, e.maximum);
+    }
+    SoapySDRStrings_clear(&gains, n);
+
+    SoapySDRArgInfo *si = SoapySDRDevice_getSettingInfo(dev, &n);
+    for (size_t i = 0; i < n; i++) {
+        char *v = SoapySDRDevice_readSetting(dev, si[i].key);
+        fprintf(out, "  setting         %s=%s\n", si[i].key, v ? v : "");
+        free(v);
+    }
+    SoapySDRArgInfoList_clear(si, n);
+    SoapySDRDevice_unmake(dev);
+    fprintf(out, "\n");
+}
+
+int hfdl_soapy_probe(const char *args, FILE *out) {
+    size_t n = 0;
+    SoapySDRKwargs *list = SoapySDRDevice_enumerateStrArgs(args ? args : "", &n);
+    if (n == 0) {
+        fprintf(out, "no SoapySDR device found%s%s\n", (args && *args) ? " for " : "", (args && *args) ? args : "");
+        SoapySDRKwargsList_clear(list, n);
+        return 1;
+    }
+    for (size_t i = 0; i < n; i++) probe_one(&list[i], out);
+    SoapySDRKwargsList_clear(list, n);
+    return 0;
+}
+#else
+int hfdl_soapy_list(const char *args, FILE *out) { (void)args; (void)out; return -1; }
+int hfdl_soapy_probe(const char *args, FILE *out) {
+    (void)args;
+    fprintf(out, "hfdl-rx: built without SoapySDR support (install libsoapysdr-dev and rebuild)\n");
+    return 1;
 }
 #endif /* HAVE_SOAPYSDR */
 

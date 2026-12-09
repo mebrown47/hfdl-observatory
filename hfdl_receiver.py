@@ -149,38 +149,115 @@ def _usb_ids():
     return ids
 
 
-SDRPLAY_V3_PIDS = {"1df7:3000", "1df7:3010", "1df7:3020", "1df7:3030", "1df7:3050", "1df7:3060"}
+SDRPLAY_PROFILE = {
+    "kind": "soapysdr", "label": "SDRplay RSP (SoapySDRPlay3)",
+    "soapysdr": "driver=sdrplay", "rate": 2000000, "agc": "on",
+    "gain_elements": "RFGR=0", "soapy_settings": "rfnotch_ctrl=true,dabnotch_ctrl=true",
+}
+MIRI_PROFILE = {
+    "kind": "soapysdr", "label": "Mirics MSi2500 / RSP1 clone (SoapyMiri)",
+    "soapysdr": "driver=miri", "rate": 2000000, "gain": 8.0,
+}
+# SoapySDR drivers never auto-selected: not radios, or radios on another machine
+SOAPY_SKIP = {"audio", "remote"}
 
 
-def detect_sdr(ver_str="", usb_ids=None):
-    """Auto-detect plugged-in SDR hardware so `--band auto` works zero-config on
-    Airspy HF+, SDRplay RSP1A/RSP1B/RSPdx/RSPduo (SoapySDRPlay3), and RSP1/clone (SoapyMiri)."""
+def parse_soapy_line(line):
+    """One line of `hfdl-rx --list-devices` ("key=value,key=value") -> dict."""
+    d = {}
+    for part in line.strip().split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            d[k.strip()] = v.strip()
+    return d
+
+
+def list_soapy_devices(decoder, env=None, timeout=20):
+    """SoapySDR devices the decoder can see, as dicts of enumeration args ([] on any failure)."""
+    try:
+        r = subprocess.run([decoder, "--list-devices"], capture_output=True, text=True,
+                           timeout=timeout, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    return [d for d in (parse_soapy_line(l) for l in r.stdout.splitlines()) if d.get("driver")]
+
+
+def _soapy_choice(devices, has_hf, serial=""):
+    """Pick one enumerated SoapySDR device: the SDRplay API first, any other radio next,
+    SoapyMiri last (it hears no HF on MSi2500 clones). With serial, only a matching device."""
+    cands = []
+    for d in devices:
+        drv = d.get("driver", "").lower()
+        if drv in SOAPY_SKIP or "remote" in d:
+            continue
+        if drv == "airspyhf" and has_hf:
+            continue   # the native libairspyhf backend handles the HF+
+        if serial and serial.lower() not in d.get("serial", "").lower():
+            continue
+        rank = 0 if drv == "sdrplay" else (2 if drv == "miri" else 1)
+        cands.append((rank, len(cands), d))
+    if not cands:
+        return None
+    d = min(cands, key=lambda c: (c[0], c[1]))[2]
+    drv = d["driver"].lower()
+    if drv == "sdrplay":
+        prof = dict(SDRPLAY_PROFILE)
+    elif drv == "miri":
+        prof = dict(MIRI_PROFILE)
+    else:
+        prof = {"kind": "soapysdr", "soapysdr": "driver=%s" % d["driver"], "rate": 2000000, "agc": "on"}
+    prof["label"] = d.get("label") or d["driver"]
+    return prof
+
+
+def detect_sdr(ver_str="", usb_ids=None, soapy_devices=None, serial=""):
+    """Choose the SDR when none is given, so `--band auto` works zero-config.
+
+    The Airspy HF+ uses the native libairspyhf backend. Everything else goes through
+    SoapySDR: what it enumerates (soapy_devices, from list_soapy_devices) decides, the
+    SDRplay API (driver=sdrplay: RSP1A, RSPdx, genuine RSP1, ...) first. If enumeration
+    found nothing usable (or was not run: soapy_devices None), USB ids give a best guess."""
     ids = _usb_ids() if usb_ids is None else set(x.lower() for x in usb_ids)
     ver = (ver_str or "").lower()
     has_soapy = "soapysdr" in ver
     has_hf = "airspyhf" in ver or not has_soapy
-    if "03eb:800c" in ids and has_hf:
+    if "03eb:800c" in ids and has_hf and not serial_is_soapy(serial, soapy_devices):
         return {"kind": "airspyhf", "label": "Airspy HF+", "rate": RATE}
-    if (ids & SDRPLAY_V3_PIDS) and has_soapy:
-        return {
-            "kind": "soapysdr", "label": "SDRplay RSP1A/RSP (SoapySDRPlay3)",
-            "soapysdr": "driver=sdrplay", "rate": 2000000, "agc": "on",
-            "gain_elements": "RFGR=0", "soapy_settings": "rfnotch_ctrl=true,dabnotch_ctrl=true",
-        }
-    if "1df7:2500" in ids and has_soapy:
-        return {
-            "kind": "soapysdr", "label": "SDRplay RSP1 / MSi2500 (SoapyMiri)",
-            "soapysdr": "driver=miri", "rate": 2000000, "gain": 8.0,
-        }
+    if has_soapy and soapy_devices:
+        prof = _soapy_choice(soapy_devices, has_hf, serial)
+        if prof:
+            return prof
+    sdrplay_ids = {i for i in ids if i.startswith("1df7:")}
+    if sdrplay_ids and has_soapy:
+        # Not enumerated (SDRplay API service down, or the radio busy). RSPs use the
+        # SDRplay API; 1df7:2500 alone (RSP1 or MSi2500 clone) falls back to SoapyMiri,
+        # unless enumeration ran and found no SoapyMiri device either.
+        if sdrplay_ids == {"1df7:2500"} and soapy_devices is None:
+            return dict(MIRI_PROFILE)
+        return dict(SDRPLAY_PROFILE)
     if has_hf:
         return {"kind": "airspyhf", "label": "Airspy HF+ (default)", "rate": RATE}
     if has_soapy:
-        return {
-            "kind": "soapysdr", "label": "SDRplay (SoapySDR default)",
-            "soapysdr": "driver=sdrplay", "rate": 2000000, "agc": "on",
-            "gain_elements": "RFGR=0", "soapy_settings": "rfnotch_ctrl=true,dabnotch_ctrl=true",
-        }
+        prof = dict(SDRPLAY_PROFILE)
+        prof["label"] = "SDRplay (SoapySDR default)"
+        return prof
     return {"kind": "airspyhf", "label": "Airspy HF+", "rate": RATE}
+
+
+def serial_is_soapy(serial, soapy_devices):
+    """True when --serial names an enumerated SoapySDR device (so it is not an HF+ serial)."""
+    if not serial or not soapy_devices:
+        return False
+    return any(serial.lower() in d.get("serial", "").lower() for d in soapy_devices)
+
+
+def with_serial(args, serial):
+    """SoapySDR device args with serial=... added, unless they already name one."""
+    if not serial or "serial=" in args:
+        return args
+    return "%s,serial=%s" % (args, serial) if args else "serial=%s" % serial
 
 
 class Archive:
@@ -329,7 +406,12 @@ class Receiver:
         self.native = is_clean_room(self.decoder, self.decoder_version)
         # Auto-detect attached SDR (Airspy HF+, SDRplay RSP1A, RSP1/clone) when not explicitly forced
         if self.native and not a.iq_file and not a.source_cmd and not a.soapysdr and not getattr(a, "airspyhf", False):
-            det = detect_sdr(self.decoder_version)
+            ids = _usb_ids()
+            # Enumerate SoapySDR only when it can matter: not for a plain HF+ station
+            soapy = None
+            if "soapysdr" in (self.decoder_version or "").lower() and ("03eb:800c" not in ids or a.serial):
+                soapy = list_soapy_devices(self.decoder, self.env)
+            det = detect_sdr(self.decoder_version, usb_ids=ids, soapy_devices=soapy, serial=a.serial)
             if det["kind"] == "soapysdr":
                 a.soapysdr = det["soapysdr"]
                 if getattr(a, "_rate_auto", False) or a.rate is None:
@@ -343,6 +425,10 @@ class Receiver:
                 if not a.soapy_settings and det.get("soapy_settings"):
                     a.soapy_settings = det["soapy_settings"]
                 log("auto-detected SDR: %s (%s @ %d Hz)" % (det["label"], a.soapysdr, a.rate))
+            else:
+                log("auto-detected SDR: %s" % det["label"])
+        if a.soapysdr and a.serial:
+            a.soapysdr = with_serial(a.soapysdr, a.serial)
         if a.rate is None:
             a.rate = 2000000 if a.soapysdr else RATE
         self.stop = threading.Event()
@@ -810,11 +896,13 @@ def main():
     ap.add_argument("--decoder", default="", help="path to HFDL decoder (default: decoder/hfdl-rx)")
     ap.add_argument("--dumphfdl", default="", help="alias for --decoder")
     ap.add_argument("--airspyhf", action="store_true", help="Force Airspy HF+ backend (otherwise auto-detected)")
-    ap.add_argument("--serial", default="", help="Airspy HF+ serial number")
+    ap.add_argument("--serial", default="", help="radio serial number: the Airspy HF+'s, or a SoapySDR device's "
+                    "(added to the device args as serial=...; see decoder/hfdl-rx --list-devices)")
     ap.add_argument("--lna", action="store_true", help="HF+ preamplifier on")
     ap.add_argument("--agc", choices=["on", "off"], default=None, help="AGC setting (HF+ or SoapySDR)")
     ap.add_argument("--attenuation", type=int, default=None, help="HF+ attenuator 0..8 (6 dB steps)")
-    ap.add_argument("--soapysdr", default="", help="SoapySDR device args (e.g. driver=sdrplay for RSP1A, driver=miri for RSP1)")
+    ap.add_argument("--soapysdr", default="", help="SoapySDR device args, e.g. driver=sdrplay (default: auto-detected; "
+                    "see decoder/hfdl-rx --list-devices)")
     ap.add_argument("--gain", type=float, default=None, help="SoapySDR overall RX gain in dB")
     ap.add_argument("--gain-elements", default="", help="SoapySDR per-stage gains (e.g. RFGR=0,IFGR=40)")
     ap.add_argument("--bandwidth", type=float, default=None, help="SoapySDR analog IF bandwidth in Hz")

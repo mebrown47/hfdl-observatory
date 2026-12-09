@@ -22,8 +22,8 @@ ICAO Annex 10 Vol. III Ch. 11 and ARINC 635 with no `dumphfdl` code:
   fallback for low-SNR flat fading), fade-weighted soft-decision K=7 Viterbi, and
   clean-room SPDU/MPDU/LPDU/HFNPDU parsers linking MIT-licensed `libacars-2`.
 - Direct `libairspyhf` (Airspy HF+) and `SoapySDR` (SDRplay RSP1A/RSP1B/RSPdx/RSPduo
-  via `SoapySDRPlay3`, RSP1 via `SoapyMiri`, etc.) streaming, auto-detected at startup,
-  plus `--iq-file` / stdin (`CF32`, `CS16`, `CU8`) support.
+  via the SDRplay API and `SoapySDRPlay3`, other SoapySDR radios generically) streaming,
+  auto-detected at startup, plus `--iq-file` / stdin (`CF32`, `CS16`, `CU8`) support.
 
 ## Quick start
 
@@ -48,6 +48,27 @@ The dashboard has no login, and includes a live Auto/Manual band selector for th
 receiver. Put it behind a proxy with a login before opening port 8897 to the internet.
 
 Port 8897: the other observatories use 8888 to 8896 (iridium 8890, VDL2 8891).
+
+## Choosing the radio
+
+The Airspy HF+ uses its own native backend. Every other radio goes through SoapySDR:
+at startup the receiver asks SoapySDR which devices exist and takes, in order, an
+SDRplay radio on the SDRplay API (`driver=sdrplay`), then any other SoapySDR radio,
+then SoapyMiri (sound cards and network devices are never picked). If an HF+ is
+plugged in, it wins unless `--serial` names a SoapySDR radio.
+
+```bash
+decoder/hfdl-rx --list-devices          # what SoapySDR sees: one line of device args each
+decoder/hfdl-rx --probe driver=sdrplay  # gains, rates, antennas, settings (stop hfdl-receiver first)
+python3 hfdl_receiver.py --serial 2203012345 ...       # one radio among several, by serial
+python3 hfdl_receiver.py --soapysdr driver=rtlsdr ...  # or name the device args yourself
+```
+
+An SDRplay radio needs SDRplay's API v3 service (from sdrplay.com) and the
+`SoapySDRPlay3` module. If the radio stops sending samples for 10 s (service hung,
+radio gone from USB), `hfdl-rx` exits and the receiver restarts it. MSi2500
+"RSP1" clones (USB `1df7:2500`) are seen through SoapyMiri, but in tests here
+received no HF at all.
 
 ## By hand
 

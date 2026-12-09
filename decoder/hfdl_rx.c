@@ -21,6 +21,7 @@
 #include <string.h>
 #include <strings.h>
 #include <signal.h>
+#include <unistd.h>
 #include <time.h>
 #include <math.h>
 #include <libacars/version.h>
@@ -28,6 +29,15 @@
 #define HFDL_RX_VERSION "0.2.0"
 
 static volatile int g_stop = 0;
+
+static void on_probe_timeout(int sig) {
+    (void)sig;
+    static const char msg[] = "\nhfdl-rx: --probe gave up after 30 s: the SoapySDR module stopped answering "
+                              "(the details above are still valid)\n";
+    ssize_t w = write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+    (void)w;
+    _exit(3);
+}
 
 static void on_signal(int sig) {
     (void)sig;
@@ -104,6 +114,9 @@ static void usage(const char *prog) {
         "Usage: %s [options] FREQ_KHZ [FREQ_KHZ ...]\n"
         "  --airspyhf                  Read directly from Airspy HF+ via libairspyhf\n"
         "  --soapysdr ARGS             Read directly from SoapySDR device (e.g. driver=sdrplay or driver=miri)\n"
+        "  --list-devices [ARGS]       List SoapySDR devices, one line of device args each, and exit\n"
+        "  --probe [ARGS]              Open each SoapySDR device (or those matching ARGS), print what it\n"
+        "                              offers (gains, rates, antennas, settings) and exit\n"
         "  --gain DB                   SoapySDR overall RX gain in dB\n"
         "  --gain-elements SPEC        SoapySDR per-stage gains (e.g. RFGR=0,IFGR=40)\n"
         "  --bandwidth HZ              SoapySDR analog IF bandwidth in Hz (0=driver default)\n"
@@ -162,6 +175,21 @@ int main(int argc, char **argv) {
                    ", soapysdr"
 #endif
                    ")\n", HFDL_RX_VERSION, LA_VERSION);
+            return 0;
+        } else if (strcmp(a, "--list-devices") == 0 || strcmp(a, "--probe") == 0) {
+            const char *dargs = (i + 1 < argc && argv[i + 1][0] != '-') ? argv[i + 1] : "";
+            if (strcmp(a, "--probe") == 0) {
+                /* Some SoapySDR modules hang while opening or closing a device: print as we go, give up after 30 s */
+                setvbuf(stdout, NULL, _IOLBF, 0);
+                signal(SIGALRM, on_probe_timeout);
+                alarm(30);
+                return hfdl_soapy_probe(dargs, stdout);
+            }
+            int n = hfdl_soapy_list(dargs, stdout);
+            if (n < 0) {
+                fprintf(stderr, "hfdl-rx: built without SoapySDR support\n");
+                return 1;
+            }
             return 0;
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             usage(argv[0]);

@@ -65,7 +65,7 @@ python3 hfdl_receiver.py --soapysdr driver=rtlsdr ...  # or name the device args
 ```
 
 An SDRplay radio needs SDRplay's API v3 service (from sdrplay.com) and the
-`SoapySDRPlay3` module. If the radio stops sending samples for 10 s (service hung,
+`SoapySDRPlay3` module: see [docs/SDRPLAY-SETUP.md](docs/SDRPLAY-SETUP.md). If the radio stops sending samples for 10 s (service hung,
 radio gone from USB), `hfdl-rx` exits and the receiver restarts it. MSi2500
 "RSP1" clones (USB `1df7:2500`) are seen through SoapyMiri, but in tests here
 received no HF at all.

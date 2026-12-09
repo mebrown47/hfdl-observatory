@@ -134,6 +134,15 @@ class Receiver(unittest.TestCase):
             src, cmd = r2.command(13297.0, [13276.0, 13312.0])
             self.assertIn("driver=sdrplay,serial=2203012345", cmd)
             self.assertNotIn("--serial", cmd)
+            # Named by hand with no gain options: the SDRplay defaults still apply
+            Args.serial = ""
+            Args.agc = None
+            Args.gain_elements = ""
+            Args.soapy_settings = ""
+            src, cmd = hfdl_receiver.Receiver(Args()).command(13297.0, [13276.0, 13312.0])
+            self.assertEqual(cmd[cmd.index("--agc") + 1], "on")
+            self.assertEqual(cmd[cmd.index("--gain-elements") + 1], "RFGR=0")
+            self.assertEqual(cmd[cmd.index("--soapy-settings") + 1], "rfnotch_ctrl=true,dabnotch_ctrl=true")
         finally:
             shutil.rmtree(d)
 

@@ -246,6 +246,20 @@ def detect_sdr(ver_str="", usb_ids=None, soapy_devices=None, serial=""):
     return {"kind": "airspyhf", "label": "Airspy HF+", "rate": RATE}
 
 
+def apply_profile(a, prof):
+    """Fill receiver options left unset with a SoapySDR radio profile's defaults."""
+    if getattr(a, "_rate_auto", False) or a.rate is None:
+        a.rate = prof["rate"]
+    if a.agc is None and prof.get("agc"):
+        a.agc = prof["agc"]
+    if a.gain is None and prof.get("gain") is not None:
+        a.gain = prof["gain"]
+    if not a.gain_elements and prof.get("gain_elements"):
+        a.gain_elements = prof["gain_elements"]
+    if not a.soapy_settings and prof.get("soapy_settings"):
+        a.soapy_settings = prof["soapy_settings"]
+
+
 def serial_is_soapy(serial, soapy_devices):
     """True when --serial names an enumerated SoapySDR device (so it is not an HF+ serial)."""
     if not serial or not soapy_devices:
@@ -414,19 +428,13 @@ class Receiver:
             det = detect_sdr(self.decoder_version, usb_ids=ids, soapy_devices=soapy, serial=a.serial)
             if det["kind"] == "soapysdr":
                 a.soapysdr = det["soapysdr"]
-                if getattr(a, "_rate_auto", False) or a.rate is None:
-                    a.rate = det["rate"]
-                if a.agc is None and det.get("agc"):
-                    a.agc = det["agc"]
-                if a.gain is None and det.get("gain") is not None:
-                    a.gain = det["gain"]
-                if not a.gain_elements and det.get("gain_elements"):
-                    a.gain_elements = det["gain_elements"]
-                if not a.soapy_settings and det.get("soapy_settings"):
-                    a.soapy_settings = det["soapy_settings"]
+                apply_profile(a, det)
                 log("auto-detected SDR: %s (%s @ %d Hz)" % (det["label"], a.soapysdr, a.rate))
             else:
                 log("auto-detected SDR: %s" % det["label"])
+        elif a.soapysdr and "driver=sdrplay" in a.soapysdr.replace(" ", "").lower():
+            # Named by hand: the same SDRplay defaults, unless the options set them
+            apply_profile(a, SDRPLAY_PROFILE)
         if a.soapysdr and a.serial:
             a.soapysdr = with_serial(a.soapysdr, a.serial)
         if a.rate is None:

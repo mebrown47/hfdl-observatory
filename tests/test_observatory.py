@@ -192,6 +192,34 @@ class Receiver(unittest.TestCase):
         self.assertIn("2203099999", det([rsp1a, rsp1a_b], serial="2203099999")["label"])
         self.assertEqual(det([rtl], ids={"1df7:3000"}, serial="nope")["soapysdr"], "driver=sdrplay")
 
+    def test_auto_detect_skips_radios_without_hf(self):
+        """Ben's first field test: no SDRplay API yet; SoapySDR saw an Airspy R2/Mini and the
+        RSP1A only through SoapyMiri. Neither may be picked; aim at the SDRplay API and say why."""
+        v = "0.2.0 (libacars 2.2.3, soapysdr)"
+        airspy = {"driver": "airspy", "label": "AirSpy One [637862dc2e9f52d7]", "serial": "637862dc2e9f52d7"}
+        miri_rsp1a = {"driver": "miri", "label": "SDRplay RSP1A", "miri": "0"}
+        rsp1a = {"driver": "sdrplay", "label": "SDRplay Dev0 RSP1A 2203012345", "serial": "2203012345"}
+        d = hfdl_receiver.detect_sdr(v, usb_ids={"1df7:3000", "1d50:60a1"}, soapy_devices=[airspy, miri_rsp1a])
+        self.assertEqual(d["soapysdr"], "driver=sdrplay")
+        self.assertIn("does not list it", d["label"])
+        notes = " | ".join(d["notes"])
+        self.assertIn("AirSpy One", notes)
+        self.assertIn("cannot tune HF", notes)
+        self.assertIn("only through SoapyMiri", notes)
+        self.assertIn("SDRPLAY-SETUP", notes)
+        # Once the SDRplay API is installed, it is chosen, with the others noted
+        d = hfdl_receiver.detect_sdr(v, usb_ids={"1df7:3000", "1d50:60a1"},
+                                     soapy_devices=[airspy, miri_rsp1a, rsp1a])
+        self.assertEqual((d["soapysdr"], d["label"]), ("driver=sdrplay", "SDRplay Dev0 RSP1A 2203012345"))
+        # A VHF-only radio alone is never auto-picked
+        d = hfdl_receiver.detect_sdr(v, usb_ids={"1d50:60a1"}, soapy_devices=[airspy])
+        self.assertEqual(d["label"], "SDRplay (SoapySDR default)")
+        self.assertIn("cannot tune HF", " ".join(d["notes"]))
+        # An MSi2500 clone (generic label) is still usable through SoapyMiri
+        clone = {"driver": "miri", "label": "Mirics MSi2500 default (e.g. VTX3D card)", "miri": "0"}
+        self.assertEqual(hfdl_receiver.detect_sdr(v, usb_ids={"1df7:2500"}, soapy_devices=[clone])["soapysdr"],
+                         "driver=miri")
+
     def test_soapy_device_list_and_serial_args(self):
         self.assertEqual(hfdl_receiver.parse_soapy_line("driver=sdrplay,label=SDRplay Dev0 RSP1A 22,serial=22\n"),
                          {"driver": "sdrplay", "label": "SDRplay Dev0 RSP1A 22", "serial": "22"})

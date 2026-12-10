@@ -69,24 +69,38 @@ if [ -n "$DEC" ] && "$DEC" --version 2>/dev/null | grep -q soapysdr; then
   SOAPY_DEVS=$(timeout 30 "$DEC" --list-devices 2>/dev/null | grep 'driver=' | grep -v '^driver=audio\|,driver=audio' || true)
 fi
 if grep -qi '03eb:800c' <<<"$USB"; then
-  ok "Airspy HF+ detected (native backend, auto-selected by hfdl-receiver)"
+  ok "Airspy HF+ on USB (native backend)"
 fi
 if [ -n "$SOAPY_DEVS" ]; then
   while IFS= read -r d; do ok "SoapySDR device: $d"; done <<<"$SOAPY_DEVS"
-  if grep -q 'driver=sdrplay' <<<"$SOAPY_DEVS"; then
-    ok "SDRplay radio found through the SDRplay API (driver=sdrplay): auto-selected unless an HF+ is plugged in"
+fi
+# An SDRplay RSP (USB 1df7:30xx; 1df7:2500 is an RSP1 or a clone) needs the SDRplay API and SoapySDRPlay3
+if grep -qiE '1df7:30[0-9a-f]{2}' <<<"$USB" && ! grep -q 'driver=sdrplay' <<<"$SOAPY_DEVS"; then
+  warn "an SDRplay radio is on USB, but SoapySDR has no driver=sdrplay device:"
+  if [ ! -d /opt/sdrplay_api ]; then
+    warn "  the SDRplay API v3 is not installed (/opt/sdrplay_api missing): download it from https://www.sdrplay.com/api/"
+  elif ! systemctl is-active --quiet sdrplay 2>/dev/null && ! pgrep -f sdrplay_apiService >/dev/null; then
+    warn "  the SDRplay API service is not running: sudo systemctl enable --now sdrplay"
   fi
-  if grep -q 'driver=miri' <<<"$SOAPY_DEVS" && ! grep -q 'driver=sdrplay' <<<"$SOAPY_DEVS"; then
-    warn "only SoapyMiri sees the Mirics radio: MSi2500 clones receive no HF this way. A genuine RSP1 works"
-    warn "through the SDRplay API v3 + SoapySDRPlay3 (driver=sdrplay) instead"
+  if ! command -v SoapySDRUtil >/dev/null; then
+    warn "  SoapySDRUtil is missing (sudo apt install soapysdr-tools), so the SoapySDRPlay3 module was not checked"
+  elif ! SoapySDRUtil --info 2>/dev/null | grep -qi 'sdrplay'; then
+    warn "  the SoapySDRPlay3 module is not installed (build it from https://github.com/pothosware/SoapySDRPlay3)"
   fi
-  warn "details for one device (stop hfdl-receiver first): $DEC --probe driver=..."
-elif grep -qiE '1df7:[0-9a-f]{4}' <<<"$USB"; then
-  warn "SDRplay hardware on USB, but SoapySDR lists no SDRplay device. Check the SDRplay API service"
-  warn "(systemctl status sdrplay  or  sdrplay_apiService), SoapySDRPlay3 (SoapySDRUtil --info | grep -i sdrplay),"
-  warn "and that nothing else is using the radio"
-elif ! grep -qi '03eb:800c' <<<"$USB"; then
-  warn "no SDR found right now (plug it in anytime: hfdl-receiver detects it when it starts)"
+  warn "  see docs/SDRPLAY-SETUP.md; until then the receiver keeps retrying the SDRplay radio and uses no other"
+fi
+if grep -q 'driver=miri' <<<"$SOAPY_DEVS" && ! grep -qiE '1df7:30[0-9a-f]{2}' <<<"$USB" && ! grep -q 'driver=sdrplay' <<<"$SOAPY_DEVS"; then
+  warn "a Mirics radio is seen only through SoapyMiri: MSi2500 clones receive no HF this way; a genuine RSP1"
+  warn "works through the SDRplay API v3 + SoapySDRPlay3 (driver=sdrplay), see docs/SDRPLAY-SETUP.md"
+fi
+if [ -n "$DEC" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      "  note: "*) warn "${line#  note: }" ;;
+      *) ok "the receiver will use: $line" ;;
+    esac
+  done < <(cd "$DIR" && timeout 40 python3 hfdl_receiver.py --which-sdr 2>/dev/null)
+  ok "change it with --soapysdr ARGS (and --serial N) in HFDL_ARGS; details: $DEC --probe driver=... (stop hfdl-receiver first)"
 fi
 
 info "Testing"

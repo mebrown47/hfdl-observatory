@@ -54,7 +54,10 @@ Port 8897: the other observatories use 8888 to 8896 (iridium 8890, VDL2 8891).
 The Airspy HF+ uses its own native backend. Every other radio goes through SoapySDR:
 at startup the receiver asks SoapySDR which devices exist and takes, in order, an
 SDRplay radio on the SDRplay API (`driver=sdrplay`), then any other SoapySDR radio,
-then SoapyMiri (sound cards and network devices are never picked). If an HF+ is
+then SoapyMiri. Sound cards, network devices and radios that cannot tune HF by
+themselves (Airspy R2/Mini, bladeRF, Pluto, ...) are never picked automatically, and
+while an SDRplay radio is plugged in the receiver keeps to it.
+`python3 hfdl_receiver.py --which-sdr` says which radio it will use and why. If an HF+ is
 plugged in, it wins unless `--serial` names a SoapySDR radio.
 
 ```bash

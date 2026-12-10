@@ -2,7 +2,7 @@
 # the archive. Station options go in ~/.config/hfdl-observatory.env (see
 # hfdl-observatory.env.example). install.sh fills in @DIR@.
 [Unit]
-Description=hfdl-receiver: HFDL on the Airspy HF+
+Description=hfdl-receiver: HFDL receiver (Airspy HF+ or SoapySDR radio)
 After=network-online.target
 
 [Service]

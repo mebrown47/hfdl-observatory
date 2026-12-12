@@ -98,8 +98,10 @@ fi
 info "Checking hardware"
 # A radio the receiver holds is not listed (the SDRplay API hides a busy RSP), so let it go
 # for the check; the receiver starts again at the end.
+RX_HELD=0
 if systemctl --user is-active --quiet hfdl-receiver.service 2>/dev/null; then
   if [ "$DRY" = 1 ]; then
+    RX_HELD=1
     warn "hfdl-receiver is running and holds its radio, so the check below may not see that radio"
   else
     systemctl --user stop hfdl-receiver.service
@@ -112,15 +114,25 @@ USB=$(command -v lsusb >/dev/null && lsusb || true)
 HAS_HFPLUS=0
 grep -qi '03eb:800c' <<<"$USB" && HAS_HFPLUS=1
 SOAPY_DEVS=""
-if [ -n "$DEC" ] && "$DEC" --version 2>/dev/null | grep -q soapysdr; then
-  SOAPY_DEVS=$(timeout 30 "$DEC" --list-devices 2>/dev/null | grep 'driver=' | grep -vE '(^|,)driver=(audio|remote)(,|$)' || true)
+list_soapy() {
+  timeout 30 "$DEC" --list-devices 2>/dev/null | grep 'driver=' | grep -vE '(^|,)driver=(audio|remote)(,|$)' || true
+}
+if [ -n "$DEC" ] && [[ "$("$DEC" --version 2>/dev/null)" == *soapysdr* ]]; then
+  SOAPY_DEVS=$(list_soapy)
+  # The SDRplay API service lists an RSP again only a few seconds after its last user lets go.
+  for _ in 1 2 3 4 5; do
+    grep -qiE '1df7:30[0-9a-f]{2}' <<<"$USB" && ! grep -q 'driver=sdrplay' <<<"$SOAPY_DEVS" && [ "$RX_HELD" = 0 ] || break
+    sleep 2; SOAPY_DEVS=$(list_soapy)
+  done
 fi
 [ "$HAS_HFPLUS" = 1 ] && ok "Airspy HF+ on USB (native backend)"
 if [ -n "$SOAPY_DEVS" ]; then
   while IFS= read -r d; do ok "SoapySDR device: $d"; done <<<"$SOAPY_DEVS"
 fi
 # An SDRplay RSP (USB 1df7:30xx; 1df7:2500 is an RSP1 or a clone) needs the SDRplay API and SoapySDRPlay3
-if grep -qiE '1df7:30[0-9a-f]{2}' <<<"$USB" && ! grep -q 'driver=sdrplay' <<<"$SOAPY_DEVS"; then
+if grep -qiE '1df7:30[0-9a-f]{2}' <<<"$USB" && ! grep -q 'driver=sdrplay' <<<"$SOAPY_DEVS" && [ "$RX_HELD" = 1 ]; then
+  ok "SDRplay radio on USB (not listed while hfdl-receiver holds it)"
+elif grep -qiE '1df7:30[0-9a-f]{2}' <<<"$USB" && ! grep -q 'driver=sdrplay' <<<"$SOAPY_DEVS"; then
   warn "an SDRplay radio is on USB, but SoapySDR has no driver=sdrplay device:"
   if [ ! -d /opt/sdrplay_api ]; then
     warn "  the SDRplay API v3 is not installed (/opt/sdrplay_api missing): download it from https://www.sdrplay.com/api/"
@@ -129,7 +141,7 @@ if grep -qiE '1df7:30[0-9a-f]{2}' <<<"$USB" && ! grep -q 'driver=sdrplay' <<<"$S
   fi
   if ! command -v SoapySDRUtil >/dev/null; then
     warn "  SoapySDRUtil is missing (sudo apt install soapysdr-tools), so the SoapySDRPlay3 module was not checked"
-  elif ! SoapySDRUtil --info 2>/dev/null | grep -qi 'sdrplay'; then
+  elif [[ "$(SoapySDRUtil --info 2>/dev/null)" != *[Ss][Dd][Rr][Pp]lay* ]]; then
     warn "  the SoapySDRPlay3 module is not installed (build it from https://github.com/pothosware/SoapySDRPlay3)"
   fi
   warn "  another program using the radio also hides it (SDRuno, SDR++, a second receiver ...)"
@@ -141,7 +153,10 @@ if grep -q 'driver=miri' <<<"$SOAPY_DEVS" && ! grep -qiE '1df7:30[0-9a-f]{2}' <<
 fi
 AUTO_PICK=""      # what auto-detection chooses now
 AUTO_SOAPY=""     # its SoapySDR args, when it is a SoapySDR radio
-if [ -n "$DEC" ]; then
+if [ "$RX_HELD" = 1 ]; then
+  AUTO_PICK="not checked while hfdl-receiver runs"
+  ok "auto-detection: $AUTO_PICK (python3 hfdl_receiver.py --which-sdr, with the receiver stopped)"
+elif [ -n "$DEC" ]; then
   while IFS= read -r line; do
     case "$line" in
       "  note: "*) warn "${line#  note: }" ;;
@@ -332,7 +347,7 @@ else
 fi
 
 info "Testing"
-python3 -m unittest discover -s "$DIR/tests" 2>&1 | tail -1 | grep -q '^OK' || die "the tests fail: python3 -m unittest discover -s tests"
+[[ "$(python3 -m unittest discover -s "$DIR/tests" 2>&1 | tail -n 1)" == OK* ]] || die "the tests fail: python3 -m unittest discover -s tests"
 ok "tests pass"
 
 info "Installing the services (systemd --user)"
@@ -344,7 +359,7 @@ done
 run systemctl --user daemon-reload
 run systemctl --user enable --now "${SERVICES[@]}"
 run systemctl --user restart hfdl-receiver.service hfdl-observatory.service
-if ! loginctl show-user "$USER" 2>/dev/null | grep -q 'Linger=yes'; then
+if [[ "$(loginctl show-user "$USER" 2>/dev/null)" != *Linger=yes* ]]; then
   warn "user services stop when you log out; to keep them running: sudo loginctl enable-linger $USER"
 fi
 ok "dashboard: http://$(hostname -I 2>/dev/null | awk '{print $1}'):8897/"

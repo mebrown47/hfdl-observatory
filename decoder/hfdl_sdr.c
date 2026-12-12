@@ -137,6 +137,39 @@ static char *trim_inplace(char *s) {
     return s;
 }
 
+/* The device's own name for an antenna given short: an exact name (any case), or one
+ * whose last word it is ("B" for SoapySDRPlay3's "Antenna B"), or the name with '_'
+ * or '-' for its spaces ("Antenna_B"), as the settings file splits options on spaces.
+ * Returns a malloc'd name, or NULL when none matches (the given name is then tried as is). */
+static char *soapy_match_antenna(SoapySDRDevice *dev, const char *want) {
+    size_t n = 0;
+    char **names = SoapySDRDevice_listAntennas(dev, SOAPY_SDR_RX, 0, &n);
+    char *found = NULL;
+    for (int pass = 0; pass < 3 && !found; pass++) {
+        for (size_t i = 0; i < n && !found; i++) {
+            const char *s = names[i];
+            if (pass == 0) {
+                if (strcasecmp(s, want) == 0) found = strdup(s);
+            } else if (pass == 1) {
+                const char *sp = strrchr(s, ' ');
+                if (sp && strcasecmp(sp + 1, want) == 0) found = strdup(s);
+            } else {
+                size_t len = strlen(s);
+                if (len != strlen(want)) continue;
+                bool same = true;
+                for (size_t k = 0; k < len && same; k++) {
+                    char a = s[k], b = want[k];
+                    if (a == ' ' && (b == '_' || b == '-')) continue;
+                    same = tolower((unsigned char)a) == tolower((unsigned char)b);
+                }
+                if (same) found = strdup(s);
+            }
+        }
+    }
+    SoapySDRStrings_clear(&names, n);
+    return found;
+}
+
 static void apply_soapy_kv(SoapySDRDevice *dev, const char *spec, bool is_gain, bool verbose) {
     if (!spec || !*spec) return;
     char *copy = strdup(spec);
@@ -192,10 +225,15 @@ static int run_soapysdr(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
     apply_soapy_kv(dev, cfg->soapy_settings, false, cfg->verbose);
 
     if (cfg->antenna && *cfg->antenna) {
-        if (SoapySDRDevice_setAntenna(dev, SOAPY_SDR_RX, 0, cfg->antenna) != 0) {
+        char *ant = soapy_match_antenna(dev, cfg->antenna);
+        const char *use = ant ? ant : cfg->antenna;
+        if (SoapySDRDevice_setAntenna(dev, SOAPY_SDR_RX, 0, use) != 0) {
             fprintf(stderr, "hfdl-rx: soapysdr setAntenna(%s) warning: %s\n",
-                    cfg->antenna, SoapySDRDevice_lastError());
+                    use, SoapySDRDevice_lastError());
+        } else if (ant && strcmp(ant, cfg->antenna) != 0) {
+            fprintf(stderr, "[hfdl-rx] antenna '%s' is \"%s\"\n", cfg->antenna, ant);
         }
+        free(ant);
     }
 
     if (SoapySDRDevice_setSampleRate(dev, SOAPY_SDR_RX, 0, cfg->sample_rate) != 0) {
@@ -420,7 +458,7 @@ static void probe_one(const SoapySDRKwargs *enum_args, FILE *out) {
     size_t n = 0;
     char **ants = SoapySDRDevice_listAntennas(dev, SOAPY_SDR_RX, 0, &n);
     fprintf(out, "  antennas       ");
-    for (size_t i = 0; i < n; i++) fprintf(out, " %s", ants[i]);
+    for (size_t i = 0; i < n; i++) fprintf(out, "%s%s", i ? ", " : " ", ants[i]);
     fprintf(out, "\n");
     SoapySDRStrings_clear(&ants, n);
 

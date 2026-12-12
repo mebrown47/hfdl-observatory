@@ -260,8 +260,9 @@ def detect_sdr(ver_str="", usb_ids=None, soapy_devices=None, serial=""):
             # anyway (hfdl-rx will report it missing) rather than another radio.
             prof = dict(SDRPLAY_PROFILE)
             prof["label"] = "SDRplay radio on USB, but the SDRplay API does not list it"
-            prof["notes"] = notes + ["the SDRplay API v3 service or SoapySDRPlay3 is missing or "
-                                     "not running (%s)" % SDRPLAY_HELP]
+            prof["notes"] = notes + ["another program is using it (the hfdl-receiver service?), or the "
+                                     "SDRplay API v3 service or SoapySDRPlay3 is missing or not running "
+                                     "(%s)" % SDRPLAY_HELP]
             return prof
     if sdrplay_ids and has_soapy:
         # Not enumerated (SDRplay API service down, or the radio busy). RSPs use the

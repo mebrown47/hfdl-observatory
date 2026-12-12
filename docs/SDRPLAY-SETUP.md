@@ -83,16 +83,21 @@ built: install it and run `make -C decoder clean all`.
 
 ## 4. Settings
 
-The settings file is `~/.config/hfdl-observatory.env`. `install.sh` creates one
-from `systemd/hfdl-observatory.env.example` if there is none, and never overwrites
-an existing one. The two lines that matter:
+The settings file is `~/.config/hfdl-observatory.env`. The first `./install.sh`
+asks for the radio, its antenna input, the bands, a station ID and the position, and
+writes it; `./install.sh --reconfigure` asks again, with the current answers as the
+defaults. Otherwise it never overwrites an existing one. The two lines that matter:
 
 ```bash
 HFDL_ARGS=--band auto --station-id YOUR-ID
 OBSERVATORY_ARGS=--station LAT,LON        # decimal degrees, west and south negative
 ```
 
-Nothing radio-specific is needed: the receiver finds the SDRplay radio itself and
+An RSPdx (inputs A, B, C) or RSP2 (A, B, Hi-Z) uses input A unless told otherwise:
+put the HF antenna's input in `HFDL_ARGS`, for example `--antenna B`. The short
+name is enough; `hfdl-rx --probe driver=sdrplay` lists the radio's own names.
+
+Otherwise nothing radio-specific is needed: the receiver finds the SDRplay radio itself and
 uses IF AGC, the top LNA state (`RFGR=0`) and the FM and DAB notch filters. If
 strong broadcast stations overload it (many decoded frames failing, a high noise
 floor on every channel), reduce the LNA gain by adding for example

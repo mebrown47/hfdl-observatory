@@ -30,7 +30,9 @@ ICAO Annex 10 Vol. III Ch. 11 and ARINC 635 with no `dumphfdl` code:
 With `gcc`, `fftw3f`, `libacars-2`, and either `libairspyhf` (Airspy HF+) or `libsoapysdr-dev` (SDRplay RSP1A/RSP1) installed and your SDR plugged in:
 
 ```bash
-./install.sh            # builds decoder/hfdl-rx, runs tests, installs systemd user services
+./install.sh               # builds decoder/hfdl-rx, runs tests, asks a few questions, installs systemd user services
+./install.sh --reconfigure # ask again: radio, antenna input, bands, station ID, position, UDP feeds
+./install.sh --update      # git pull, rebuild, test, reinstall, restart (settings kept)
 ```
 
 | Service | What it is |
@@ -40,7 +42,8 @@ With `gcc`, `fftw3f`, `libacars-2`, and either `libairspyhf` (Airspy HF+) or `li
 | `hfdl-observatory` | the dashboard on port 8897 |
 
 Settings are in `~/.config/hfdl-observatory.env` (`HFDL_ARGS`, `OBSERVATORY_ARGS`);
-after an edit, `systemctl --user restart hfdl-receiver` (or `hfdl-observatory`).
+the questions write them, `--reconfigure` offers the current ones as defaults and keeps
+options it does not ask about. After an edit by hand, `systemctl --user restart hfdl-receiver` (or `hfdl-observatory`).
 Logs: `journalctl --user -u hfdl-receiver -f`. `./install.sh --uninstall` removes
 the services and keeps the archive, database and settings.
 

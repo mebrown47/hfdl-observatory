@@ -97,7 +97,7 @@ class Receiver(unittest.TestCase):
                 channels = ""
                 archive = d
                 udp = []
-                station_id = "BEN-RSP1A"
+                station_id = "TEST-RSP1A"
                 system_table = os.path.abspath(systable.DEFAULT_PATH)
                 decoder = ""
                 dumphfdl = ""
@@ -193,10 +193,10 @@ class Receiver(unittest.TestCase):
         self.assertEqual(det([rtl], ids={"1df7:3000"}, serial="nope")["soapysdr"], "driver=sdrplay")
 
     def test_auto_detect_skips_radios_without_hf(self):
-        """Ben's first field test: no SDRplay API yet; SoapySDR saw an Airspy R2/Mini and the
+        """A field install with no SDRplay API yet: SoapySDR saw an Airspy R2/Mini and the
         RSP1A only through SoapyMiri. Neither may be picked; aim at the SDRplay API and say why."""
         v = "0.2.0 (libacars 2.2.3, soapysdr)"
-        airspy = {"driver": "airspy", "label": "AirSpy One [637862dc2e9f52d7]", "serial": "637862dc2e9f52d7"}
+        airspy = {"driver": "airspy", "label": "AirSpy One [0123456789abcdef]", "serial": "0123456789abcdef"}
         miri_rsp1a = {"driver": "miri", "label": "SDRplay RSP1A", "miri": "0"}
         rsp1a = {"driver": "sdrplay", "label": "SDRplay Dev0 RSP1A 2203012345", "serial": "2203012345"}
         d = hfdl_receiver.detect_sdr(v, usb_ids={"1df7:3000", "1d50:60a1"}, soapy_devices=[airspy, miri_rsp1a])

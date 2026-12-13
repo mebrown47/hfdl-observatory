@@ -176,14 +176,14 @@ env_get() {  # a variable's value in the settings file (systemd EnvironmentFile 
 # CUR_KEEP holds everything else, carried over as it is.
 parse_hfdl_args() {
   local -a w; read -r -a w <<<"$1"
-  CUR_RADIO=auto CUR_SOAPY="" CUR_SERIAL="" CUR_ANT="" CUR_BAND=auto CUR_BANDS="" CUR_STATION="" CUR_UDP="" CUR_KEEP=""
+  CUR_RADIO=auto CUR_SOAPY="" CUR_SERIAL="" CUR_ANT="" CUR_BAND=auto CUR_BANDS="" CUR_STATION="" CUR_UDP="" CUR_BS="" CUR_KEEP=""
   local i=0 n=${#w[@]} k v
   while [ "$i" -lt "$n" ]; do
     k="${w[$i]}"; v=""; i=$((i+1))
     case "$k" in --*=*) v="${k#*=}"; k="${k%%=*}" ;; esac
     if [ -z "$v" ] && [ "$i" -lt "$n" ] && [[ "${w[$i]}" != --* ]]; then
       case "$k" in
-        --soapysdr|--serial|--antenna|--band|--bands|--station-id|--udp) v="${w[$i]}"; i=$((i+1)) ;;
+        --soapysdr|--serial|--antenna|--band|--bands|--station-id|--udp|--basestation) v="${w[$i]}"; i=$((i+1)) ;;
       esac
     fi
     case "$k" in
@@ -195,12 +195,13 @@ parse_hfdl_args() {
       --bands)      CUR_BANDS="$v" ;;
       --station-id) CUR_STATION="$v" ;;
       --udp)        CUR_UDP+=" $v" ;;
+      --basestation) CUR_BS+=" ${v:-30003}" ;;
       *)
         CUR_KEEP+=" $k${v:+ $v}"
         while [ "$i" -lt "$n" ] && [[ "${w[$i]}" != --* ]]; do CUR_KEEP+=" ${w[$i]}"; i=$((i+1)); done ;;
     esac
   done
-  CUR_UDP="$(echo $CUR_UDP)"; CUR_KEEP="$(echo $CUR_KEEP)"
+  CUR_UDP="$(echo $CUR_UDP)"; CUR_BS="$(echo $CUR_BS)"; CUR_KEEP="$(echo $CUR_KEEP)"
 }
 
 parse_obs_args() {
@@ -318,6 +319,14 @@ configure() {
   done
   feeds="$(ask "Feed decoded JSON over UDP: HOST:PORT destinations, space-separated (none for none)" "${CUR_UDP:-none}")"
   if [ "$feeds" != none ]; then for f in $feeds; do extra+=" --udp $f"; done; fi
+  while :; do
+    bsf="$(ask "Aircraft positions as BaseStation (SBS): PORT to serve (tar1090, VRS), HOST:PORT to push to; space-separated (none for none)" "${CUR_BS:-none}")"
+    bad=""; [ "$bsf" = none ] || for f in $bsf; do [[ "$f" =~ ^([^:[:space:]]+:)?[0-9]{1,5}$ ]] || bad="$f"; done
+    [ -z "$bad" ] && break
+    say "  not PORT or HOST:PORT: $bad"
+    tries=$((tries+1)); [ "$tries" -ge 6 ] && { bsf=none; warn "no BaseStation feed set"; break; }
+  done
+  if [ "$bsf" != none ]; then for f in $bsf; do extra+=" --basestation $f"; done; fi
 
   squeeze() { printf '%s' "$*" | sed 's/^ *//; s/  */ /g; s/ *$//'; }
   NEW_HFDL="$(squeeze "$radio_args $ant_args $band_args $extra $CUR_KEEP")"

@@ -10,6 +10,7 @@ Two parts, joined by an archive of JSON lines:
 ```
 Airspy HF+ / SDRplay RSP1A ─ decoder/hfdl-rx (C11, libairspyhf/SoapySDR + libacars-2) ─ hfdl_receiver.py ─┬─ archive/hfdl-YYYYMMDD.jsonl ─ rollup.py ─ observatory.db ─ server.py :8897
                                                                                                            ├─ UDP: JSON to acarshub, aggregators
+                                                                                                           ├─ TCP: BaseStation (SBS) positions to tar1090, VRS, aggregators
                                                                                                            └─ archive/receiver.json (live state + per-channel S-meter)
 ```
 
@@ -31,7 +32,7 @@ With `gcc`, `fftw3f`, `libacars-2`, and either `libairspyhf` (Airspy HF+) or `li
 
 ```bash
 ./install.sh               # builds decoder/hfdl-rx, runs tests, asks a few questions, installs systemd user services
-./install.sh --reconfigure # ask again: radio, antenna input, bands, station ID, position, UDP feeds
+./install.sh --reconfigure # ask again: radio, antenna input, bands, station ID, position, UDP and BaseStation feeds
 ./install.sh --update      # git pull, rebuild, test, reinstall, restart (settings kept)
 ```
 
@@ -82,6 +83,8 @@ received no HF at all.
 python3 hfdl_receiver.py --list-bands                 # the band plan from the system table
 python3 hfdl_receiver.py --band auto                  # choose bands by experience (below)
 python3 hfdl_receiver.py --band 13 --udp 127.0.0.1:5556 --station-id XX-HFDL
+python3 hfdl_receiver.py --band auto --basestation feed.example.net:22033   # push SBS positions
+python3 hfdl_receiver.py --band auto --basestation                        # serve SBS on port 30003
 python3 hfdl_receiver.py --iq-file cap.cs16 --format ci16 --rate 192000 --centre 8901
 
 python3 observatory/rollup.py -v                      # archive/ -> observatory/observatory.db
@@ -123,6 +126,25 @@ receiver adds its own `{"receiver": ...}` lines when it starts and stops a
 band and every minute: which channels it was listening to, and when. That is
 how the dashboard tells "the station wasn't heard" from "we weren't
 listening".
+
+**BaseStation output** (`--basestation`, repeatable). Aircraft positions as
+SBS `MSG,3` lines, as vdl2-observatory sends them and as dumphfdl's
+`--output decoded:basestation:tcp:...` does:
+- `--basestation` or `--basestation PORT`: a server (default port 30003) that
+  tar1090, Virtual Radar Server and the like connect to;
+- `--basestation HOST:PORT`: pushed to that host as a TCP client, reconnecting
+  by itself every 10 s while it is unreachable.
+
+Positions come from the same places the dashboard's map takes them: the
+aircraft's HFNPDU position reports (performance and frequency data), ADS-C
+basic reports (the only ones with altitude) and coordinates in ACARS position
+reports. SBS names an aircraft by its ICAO address, which HFDL carries only in
+logons: each PDU names the aircraft by an id its ground station assigned. So a
+position goes out once the receiver has heard that aircraft's logon, which it
+remembers for 6 hours in `archive/ac-ids.json`, across restarts and band
+changes. At the author's station, over a week, 389 of 845 position reports had a
+known address and went out. The callsign is the aircraft's latest flight id; ground
+speed and track are worked out between two of its positions at least 10 s apart.
 
 **Other radios.** `--source-cmd` takes any command that writes IQ to stdout,
 with `{freq_mhz}`, `{freq_khz}`, `{freq_hz}` and `{rate}` filled in; give

@@ -44,6 +44,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "observatory"))
 import systable  # noqa: E402
+import basestation  # noqa: E402
 
 RATE = 768000
 DEFAULT_AUTO_BANDS = [21, 17, 13, 11, 10, 8, 6, 5]
@@ -447,6 +448,9 @@ class Receiver:
         self.table = systable.parse(a.system_table)
         self.archive = Archive(a.archive)
         self.udp = Udp(a.udp)
+        feeds = getattr(a, "basestation", None)
+        self.bs = basestation.BaseStation(feeds) if feeds else None
+        self.tracker = basestation.Tracker(os.path.join(a.archive, "ac-ids.json")) if feeds else None
         self.history = BandHistory(os.path.join(a.archive, "band-history.json"))
         dec_arg = a.decoder or a.dumphfdl
         self.decoder, self.env = find_decoder(dec_arg)
@@ -747,6 +751,8 @@ class Receiver:
             t = (h.get("t") or {}).get("sec") or time.time()
             self.archive.write(line, t)
             self.udp.send(line)
+            if self.bs:
+                self.bs.send_positions(self.tracker.positions(h))
             n += 1
             self.note(h, t)
             if time.time() - last_beat >= HEARTBEAT and not self.a.iq_file:
@@ -962,6 +968,10 @@ def main():
                     "frequency in the window)")
     ap.add_argument("--archive", default=os.path.join(HERE, "archive"))
     ap.add_argument("--udp", action="append", default=[], help="HOST:PORT for HFDL JSON (repeatable)")
+    ap.add_argument("--basestation", action="append", default=[], nargs="?", const="30003", metavar="PORT|HOST:PORT",
+                    help="aircraft positions as BaseStation (SBS) MSG,3 lines: a server on PORT (default 30003) "
+                    "that tools such as tar1090 or Virtual Radar Server connect to, or HOST:PORT to push to "
+                    "(reconnects by itself); repeatable")
     ap.add_argument("--station-id", default="", help="station id in the JSON")
     ap.add_argument("--system-table", default=os.path.abspath(systable.DEFAULT_PATH))
     ap.add_argument("--decoder", default="", help="path to HFDL decoder (default: decoder/hfdl-rx)")
@@ -992,6 +1002,11 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true", help="log decoder and source messages")
     ap.add_argument("--version", action="store_true")
     a = ap.parse_args()
+    for d in a.basestation:
+        try:
+            basestation.parse_dest(d)
+        except ValueError:
+            ap.error("--basestation %s: give PORT or HOST:PORT" % d)
     a._rate_auto = (a.rate is None)
     if a.rate is None:
         a.rate = 2000000 if a.soapysdr else RATE

@@ -24,6 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "observatory"))
 sys.path.insert(0, os.path.join(HERE, ".."))
 import api  # noqa: E402
+import basestation  # noqa: E402
 import rollup  # noqa: E402
 import systable  # noqa: E402
 import hfdl_receiver  # noqa: E402
@@ -570,6 +571,81 @@ class TextPosition(unittest.TestCase):
         self.assertEqual(rollup.text_position("POS 4730N12215W", "H1"), (47.5, -122.25))
         self.assertIsNone(rollup.text_position("WX N21306W091291", "C1"))
         self.assertIsNone(rollup.text_position("POS N21996W091291", "H1"))
+
+
+
+class BaseStationFeed(unittest.TestCase):
+    """--basestation: positions from the sample as SBS MSG,3 lines, over TCP both ways."""
+
+    def lines(self, tracker):
+        bs = basestation.BaseStation([])
+        out = []
+        with open(os.path.join(HERE, "data", "sample.jsonl"), encoding="utf-8") as f:
+            for l in f:
+                h = json.loads(l).get("hfdl")
+                for x in tracker.positions(h) if h else []:
+                    out.append(bs.line(*x, bs._derive(x[0], x[2], x[3], x[5])))
+        return out
+
+    def test_positions_need_an_address(self):
+        out = self.lines(basestation.Tracker())
+        self.assertTrue(out)
+        for l in out:
+            f = l.rstrip("\r\n").split(",")
+            self.assertEqual(len(f), 22)
+            self.assertEqual(f[:2], ["MSG", "3"])
+            self.assertRegex(f[4], r"^[0-9A-F]{6}$")
+            self.assertTrue(-90 <= float(f[14]) <= 90 and -180 <= float(f[15]) <= 180)
+            if f[12]:
+                self.assertTrue(0.5 < float(f[12]) < 700)
+            self.assertTrue(l.endswith("\r\n"))
+
+    def test_pairings_kept_across_restarts(self):
+        d = tempfile.mkdtemp()
+        try:
+            path = os.path.join(d, "ac-ids.json")
+            first = basestation.Tracker(path)
+            n = len(self.lines(first))
+            self.assertTrue(first.ac_ids and os.path.exists(path))
+            again = basestation.Tracker(path)
+            self.assertEqual(again.ac_ids, first.ac_ids)
+            self.assertGreaterEqual(len(self.lines(again)), n)
+        finally:
+            shutil.rmtree(d)
+
+    def test_destinations(self):
+        self.assertEqual(basestation.parse_dest("30003"), (None, 30003))
+        self.assertEqual(basestation.parse_dest("feed.example.net:22033"), ("feed.example.net", 22033))
+        for bad in ("host:0", "host:x", "70000"):
+            with self.assertRaises(ValueError):
+                basestation.parse_dest(bad)
+
+    def test_server_and_client_over_tcp(self):
+        import socket
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        push_port = sock.getsockname()[1]
+        free = socket.socket()
+        free.bind(("", 0))
+        serve_port = free.getsockname()[1]
+        free.close()
+        bs = basestation.BaseStation([str(serve_port), "127.0.0.1:%d" % push_port])
+        pushed, _ = sock.accept()
+        tool = socket.create_connection(("127.0.0.1", serve_port))
+        for _ in range(50):
+            if bs.clients:
+                break
+            time.sleep(0.05)
+        bs.send_positions([("A1B2C3", "TST123", 47.5, -122.25, 35000, 1797128000)])
+        want = b"MSG,3,1,1,A1B2C3,1,2026/12/13,02:13:20.000,2026/12/13,02:13:20.000,TST123,35000,,,47.500000,-122.250000,,,,,,0\r\n"
+        for c in (pushed, tool):
+            c.settimeout(5)
+            self.assertEqual(c.recv(200), want)
+            c.close()
+        sock.close()
+        for s in bs.servers:
+            s.close()
 
 
 if __name__ == "__main__":

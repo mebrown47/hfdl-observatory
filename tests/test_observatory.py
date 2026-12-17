@@ -563,6 +563,86 @@ class Rollup(unittest.TestCase):
         self.assertIsInstance(f["aircraft"], list)
 
 
+class OddRecords(unittest.TestCase):
+    """Records that once stopped the rollup for good (a field report, December 2026)."""
+
+    @staticmethod
+    def freq_data(t, **slots):
+        gs = {"type": "Ground station", "id": 4, "name": "Riverhead, New York"}
+        return {"hfdl": {"t": {"sec": t}, "freq": 13276000, "bit_rate": 300, "lpdu": {
+            "err": False, "src": {"type": "Aircraft", "id": 9}, "dst": gs, "type": {"id": 13, "name": "Unnumbered data"},
+            "hfnpdu": {"err": False, "type": {"id": 213, "name": "Frequency data"}, "flight_id": "TST123",
+                       "pos": {"lat": 40.0, "lon": -60.0}, "freq_data": [dict({"gs": gs}, **slots)]}}}}
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.db = os.path.join(self.d, "o.db")
+        self.file = os.path.join(self.d, "hfdl-20261214.jsonl")
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def write(self, *records):
+        with open(self.file, "a") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+
+    def ask(self, sql):
+        con = sqlite3.connect(self.db)
+        try:
+            return con.execute(sql).fetchall()
+        finally:
+            con.close()
+
+    def test_slot_without_a_frequency(self):
+        self.write(self.freq_data(1797291847, listening_on_freqs=[{"id": 2, "freq": 13276.0}, {"id": 7}],
+                                  heard_on_freqs=[{"id": 2, "freq": 13276.0}, {"id": 8}]))
+        self.assertEqual(rollup.rollup(self.d, self.db), 1)
+        self.assertEqual(self.ask("SELECT freq, heard FROM ac_heard"), [(13276.0, 1)])
+        self.assertEqual(self.ask("SELECT COUNT(*) FROM positions"), [(1,)])
+
+    def test_bad_record_does_not_hold_up_the_rest(self):
+        import contextlib
+        import io
+        good = self.freq_data(1797291847, listening_on_freqs=[{"id": 2, "freq": 13276.0}])
+        bad = self.freq_data(1797291848, listening_on_freqs=[{"id": 2, "freq": 11387.0}, {"id": 3, "freq": "?"}])
+        self.write(good, bad, {"hfdl": "nonsense"}, good)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(rollup.rollup(self.d, self.db), 2)
+        self.assertEqual(err.getvalue().count("passed over a record"), 2)
+        self.assertEqual(self.ask("SELECT SUM(pdus) FROM hourly"), [(2,)])
+        # nothing half-written from the bad one, and it is not read again
+        self.assertEqual(self.ask("SELECT COUNT(*) FROM ac_heard WHERE freq = 11387.0"), [(0,)])
+        self.assertEqual(rollup.rollup(self.d, self.db), 0)
+
+    def test_database_trouble_still_stops_the_run(self):
+        """and leaves everything for the next run to count once"""
+        good = self.freq_data(1797291847, listening_on_freqs=[])
+        self.write(good, good)
+        real, calls = rollup.Ingest.pdu, []
+
+        def pdu(ing, h):
+            calls.append(1)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("database or disk is full")
+            real(ing, h)
+        rollup.Ingest.pdu = pdu
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                rollup.rollup(self.d, self.db)
+        finally:
+            rollup.Ingest.pdu = real
+        self.assertEqual(rollup.rollup(self.d, self.db), 2)
+        self.assertEqual(self.ask("SELECT SUM(pdus) FROM hourly"), [(2,)])
+
+    def test_live_feed_squitter_slot_without_a_frequency(self):
+        sp = {"err": False, "src": {"type": "Ground station", "id": 4},
+              "gs_status": [{"gs": {"type": "Ground station", "id": 4}, "freqs": [{"id": 2, "freq": 13276.0}, {"id": 7}]}]}
+        line = api.summarize({"t": {"sec": 1}, "freq": 13276000, "spdu": sp}, systable.parse(None))
+        self.assertTrue(line["what"].endswith("13276"))
+
+
 class TextPosition(unittest.TestCase):
     def test_forms(self):
         self.assertEqual(rollup.text_position("/POS N21306W091291/ALT", "80"), (21.51, -91.485))

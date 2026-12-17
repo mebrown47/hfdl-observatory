@@ -122,7 +122,7 @@ def summarize(h, table):
         d["kind"] = "squitter"
         d["who"] = _who(sp.get("src"), table)
         d["what"] = "; ".join("%s %s" % (systable.short_name((table["stations"].get(gs_id) or {}).get("name", "")) or gs_id,
-                                         "/".join("%g" % f["freq"] for f in s.get("freqs") or []))
+                                         "/".join("%g" % f["freq"] for f in s.get("freqs") or [] if f.get("freq")))
                               for s in sp.get("gs_status") or []
                               for gs_id in [(s.get("gs") or {}).get("id")])
         return d

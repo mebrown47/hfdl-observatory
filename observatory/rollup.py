@@ -380,8 +380,11 @@ class Ingest:
                 if n.get("freq_data"):
                     for fd in n["freq_data"]:
                         g = gs_of(fd.get("gs") or {})
-                        heard = {round(float(x["freq"]), 1) for x in fd.get("heard_on_freqs") or []}
+                        # a slot our system table has no frequency for comes as {"id": N} alone
+                        heard = {round(float(x["freq"]), 1) for x in fd.get("heard_on_freqs") or [] if x.get("freq")}
                         for x in fd.get("listening_on_freqs") or []:
+                            if not x.get("freq"):
+                                continue
                             f = round(float(x["freq"]), 1)
                             self.con.execute("INSERT INTO ac_heard VALUES (?,?,?,?,?,?,?)",
                                              (t, key, p["lat"], p["lon"], g, f, int(f in heard)))
@@ -447,7 +450,15 @@ class Ingest:
         return n_acars, n_pos, n_logon
 
 
+# What a record of an unexpected shape raises. Trouble with the database itself (locked,
+# full, damaged) is not here: that must stop the run, to be tried again.
+BAD_RECORD = (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError,
+              sqlite3.ProgrammingError, sqlite3.InterfaceError, sqlite3.IntegrityError, sqlite3.DataError)
+
+
 def ingest_file(con, ing, path, verbose=False):
+    """Fold a file's new lines in, inside the caller's transaction. A record that cannot be
+    read is undone, reported and passed over, so it never holds up the ones after it."""
     st = con.execute("SELECT offset FROM ingest_state WHERE file=?", (path,)).fetchone()
     off = st[0] if st else 0
     size = os.path.getsize(path)
@@ -460,6 +471,8 @@ def ingest_file(con, ing, path, verbose=False):
         f.seek(off)
         data = f.read()
     end = data.rfind(b"\n") + 1
+    if not con.in_transaction:
+        con.execute("BEGIN")        # else releasing the first savepoint would commit it
     for raw in data[:end].splitlines():
         try:
             d = json.loads(raw)
@@ -467,11 +480,18 @@ def ingest_file(con, ing, path, verbose=False):
             continue
         if not isinstance(d, dict):
             continue
-        if "hfdl" in d:
-            ing.pdu(d["hfdl"])
-            n += 1
-        elif "receiver" in d:
-            ing.receiver(d["receiver"])
+        con.execute("SAVEPOINT rec")
+        try:
+            if "hfdl" in d:
+                ing.pdu(d["hfdl"])
+                n += 1
+            elif "receiver" in d:
+                ing.receiver(d["receiver"])
+        except BAD_RECORD as e:
+            con.execute("ROLLBACK TO rec")
+            print("rollup: %s: passed over a record (%s: %s): %s" % (
+                os.path.basename(path), type(e).__name__, e, raw[:300].decode("utf-8", "replace")), file=sys.stderr)
+        con.execute("RELEASE rec")
     con.execute("INSERT OR REPLACE INTO ingest_state VALUES (?,?,?,?)", (path, off + end, size, int(time.time())))
     if verbose:
         print("%s: %d PDUs" % (os.path.basename(path), n))

@@ -288,7 +288,8 @@ def overview(db, archive, table, hours, station):
             "receiver": receiver_status(archive), "available_bands": avail, "live": live(archive, table),
             "rollup": int(last_rollup[0][0]) if last_rollup else None,
             "systable_version": table["version"], "spacewx": swx,
-            "wspr": wspr.layer(archive, (receiver_status(archive) or {}).get("band"))}
+            "wspr": wspr.table(archive, list(table["stations"].values()), station,
+                               (receiver_status(archive) or {}).get("band"))}
 
 
 # ------------------------------------------------------------ propagation

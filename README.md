@@ -153,7 +153,7 @@ with `{freq_mhz}`, `{freq_khz}`, `{freq_hz}` and `{rate}` filled in; give
 ## The dashboard
 
 Python 3 standard library only, no external assets, so it runs on a headless
-receiver with no internet (only space weather and the WSPR layer need it, below). The map is Natural Earth's (from vdl2-observatory's
+receiver with no internet (only space weather and the WSPR table need it, below). The map is Natural Earth's (from vdl2-observatory's
 `data/outlines.json`), drawn equirectangular. When the frame crosses the date
 line (the Pacific stations), the map is drawn across it.
 
@@ -163,7 +163,8 @@ line (the Pacific stations), the map is drawn across it.
   receiver to each station heard and from each aircraft position to its
   station; per-station and per-channel tables (CRC failures, SNR percentiles,
   bit rates, hours listened); a live feed read straight from the archive;
-  space weather and, under the map, WSPR activity, both below.
+  space weather, and which bands are open toward each ground station (WSPR),
+  both below.
 - **Propagation** (`/propagation`): for each ground-station frequency, the
   share of listened hours in which it was heard, by UTC hour of day, over 1 to 90
   days. Below that, the aircraft's view: an aircraft logging on reports which
@@ -199,19 +200,29 @@ reading in `archive/spacewx-YYYYMMDD.jsonl` (in the database as `spacewx` and
 station is sent. Without the internet the line is left out; `HFDL_SPACEWX=off`
 in the settings turns it off.
 
-**WSPR under the map.** A faint shading shows where on the globe the amateur
-band nearest the receiver's band is carrying signals: WSPR beacon paths of 1000
-km or more from the last 30 minutes, each counted at its great-circle midpoint
-(roughly where it was reflected) in 2-degree cells. The pairs are 80 m (HFDL 2
-and 3 MHz), 60 m (4, 5), 40 m (6), 30 m (8, 10, 11), 20 m (13, 15), 17 m (17) and
-15 m (21). WSPR stations are thickest in North America and Europe, so the
-shading shows where the band is open, not how open it is elsewhere. A switch in
-the map's legend turns it off. `observatory/wspr.py` asks wspr.live every 10
-minutes, from the rollup's run, for the whole world counted into cells (under
-100 kB); nothing about the station is sent. The grid is kept in
-`archive/wspr.json`, and paths, cells and SNR per band in
-`archive/wspr-YYYYMMDD.jsonl` and the database (`wspr_band`), for comparing
-with what the receiver decoded. `HFDL_WSPR=off` in the settings turns it off.
+**Bands open toward each ground station (WSPR).** The receiver hears one band
+at a time; WSPR, low-power amateur beacons reported to wspr.live from all over
+the world every two minutes, hears all of them. A table under the map gives,
+for each ground station and each HF band, the WSPR paths of the last 30
+minutes between this receiver's area and the station's: one end within 1000
+km of the receiver, the other within 1000 km of the station, 1000 km long or
+more. Each HFDL band is paired with the nearest amateur band: 80 m (HFDL 2, 3
+MHz), 60 m (4, 5), 40 m (6), 30 m (8, 10, 11), 20 m (13, 15), 17 m (17), 15 m
+(21). Ten paths or more is "open", fewer "weak". WSPR stations are thick in
+North America and Europe and rare near some ground stations (Agana, Santa
+Cruz, Krasnoyarsk); those rows are faded, since an empty cell there says
+nothing. It needs `--station`.
+
+`observatory/wspr.py` asks wspr.live every 10 minutes, from the rollup's run,
+for the paths near every ground station, counted by band and by the far end's
+5-degree square (about 40 kB); the only coordinates in the query are the
+ground stations' own, and the squares near this receiver are picked out
+locally, so nothing about the station is sent. The newest answer is kept in
+`archive/wspr.json`; each fetch's paths per band, worldwide and (with
+`--station` in `OBSERVATORY_ARGS`) toward each ground station, go to
+`archive/wspr-YYYYMMDD.jsonl` and the database (`wspr_band`, `wspr_gs`), to be
+set against what the receiver decoded. `HFDL_WSPR=off` in the settings turns
+it off.
 
 **The receiver's position** (`--station LAT,LON`) draws its paths and the
 distances to stations. With none given, the dashboard asks iridium-observatory

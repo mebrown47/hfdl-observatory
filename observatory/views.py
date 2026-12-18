@@ -18,10 +18,10 @@ OVERVIEW = ui.page("Overview", "/", r"""
         <span><i style="background:#5a6878"></i>not heard</span>
         <span><i style="background:#e6edf3;border-radius:50%"></i>aircraft position</span>
         <span><i style="background:#f778ba;transform:rotate(45deg)"></i>this receiver</span>
-        <span><i style="background:#e3b341"></i>solar grayline</span>
-        <label id="wsprlbl" style="display:none;cursor:pointer" title="WSPR beacon paths of 1000 km or more, from wspr.live, each counted at its midpoint (roughly where it was reflected): where on the globe the amateur band nearest this receiver's band is open now">
-          <input type="checkbox" id="wsprtog" style="vertical-align:middle;margin:0 3px 0 0"><i style="background:#39c5cf"></i><span id="wsprname">WSPR</span></label></div>
+        <span><i style="background:#e3b341"></i>solar grayline</span></div>
       <div id="map"></div><div class="note" id="mapnote"></div></div>
+    <div class="panel" id="wsprpanel" style="display:none"><h2>Bands open toward each ground station
+      <span class="hint" id="wsprhint"></span></h2><div id="wspr"></div><div class="note" id="wsprnote"></div></div>
     <div class="panel"><h2>PDUs per hour, by band <span class="hint">decoded, CRC good</span></h2>
       <div class="legend" id="bandlegend"></div><div id="perhour"></div>
       <div id="kpstrip"></div><div class="note" id="kpnote" style="display:none"></div></div>
@@ -78,29 +78,35 @@ document.getElementById("rxband").onchange=e=>{
   if(b)setBand("manual",b);
 };
 const KIND_COLORS={squitter:"#4aa8ff",acars:"#3fb950",position:"#e3b341",logon:"#a371f7",lpdu:"#8b98a5",damaged:"#f85149"};
-// ---- WSPR underneath: paths counted at their midpoints, in cells, shaded by how many
-let WSPR_ON=localStorage.getItem("hfdl.wspr")!=="off";
-document.getElementById("wsprtog").checked=WSPR_ON;
-document.getElementById("wsprtog").onchange=e=>{WSPR_ON=e.target.checked;
-  localStorage.setItem("hfdl.wspr",WSPR_ON?"on":"off");drawMap();};
-function drawWspr(m,w){
-  const lbl=document.getElementById("wsprlbl");
-  if(!w||!w.cells){lbl.style.display="none";return;}
-  lbl.style.display="";
-  document.getElementById("wsprname").textContent="WSPR "+w.name+", last "+w.window_min+" min"+
-    (w.age>2400?" ("+ago(w.t)+")":"");
-  if(!WSPR_ON||!w.cells.length)return;
-  const max=Math.max(...w.cells.map(c=>c[2])),lmax=Math.log(max+1),half=w.cell/2;
-  const g=el("g",{"clip-path":"url(#clip"+(m.s.parentNode.id||"m")+")","pointer-events":"none"});
-  // a few opacity steps, one path each, so thousands of cells stay cheap to draw
-  const steps=[.05,.09,.14,.2,.27],d=steps.map(()=>"");
-  for(const [la,lo,n] of w.cells){const i=Math.min(steps.length-1,Math.floor(steps.length*Math.log(n+1)/(lmax||1)*.999));
-    const [x0,y0]=m.P(la+half,lo-half),[x1,y1]=m.P(la-half,lo+half);
-    if(x1<x0)continue;      // a cell split by the frame's edge
-    d[i]+="M"+x0.toFixed(1)+" "+y0.toFixed(1)+"H"+x1.toFixed(1)+"V"+y1.toFixed(1)+"H"+x0.toFixed(1)+"Z";}
-  steps.forEach((o,i)=>{if(d[i])g.appendChild(el("path",{d:d[i],fill:"#39c5cf","fill-opacity":o}));});
-  // under everything else that is drawn on the map: just after the outlines
-  const after=m.s.querySelector("g[clip-path]");m.s.insertBefore(g,after?after.nextSibling:null);
+// ---- WSPR: paths between this receiver's area and each ground station's, by band
+function drawWsprTable(w){
+  const panel=document.getElementById("wsprpanel");
+  if(!w){panel.style.display="none";return;}
+  panel.style.display="";
+  document.getElementById("wsprhint").textContent="WSPR beacons, last "+w.window_min+" min, "+ago(w.t)+
+    (w.error?" (wspr.live not answering since)":"");
+  const box=document.getElementById("wspr"),note=document.getElementById("wsprnote");
+  if(w.no_station){box.innerHTML='<div class="empty">set --station LAT,LON to see which bands are open from here</div>';
+    note.textContent="";return;}
+  const FEW=30,cur=w.current;
+  let h='<table><tr><th class="l">station</th><th>km</th>'+w.bands.map(b=>'<th title="HFDL '+b.hfdl.join(", ")+' MHz"'+
+    (b.code===cur?' style="color:var(--fg);border-bottom:2px solid var(--accent)"':'')+'>'+b.name+
+    '<br><span class="dimtxt" style="font-weight:normal">'+b.hfdl.join(",")+' MHz</span></th>').join("")+'</tr>';
+  for(const r of w.rows){
+    const few=r.nearby<FEW;
+    h+='<tr'+(few?' style="opacity:.45"':'')+'><td class="l">'+esc(r.name)+'</td><td>'+r.km+'</td>';
+    for(const b of w.bands){const c=r.cells[b.code],on=b.code===cur?';background:#1a2230':'';
+      if(c===null){h+='<td class="dimtxt" style="text-align:center'+on+'" title="no '+b.hfdl.join("/")+' MHz frequency at this station">·</td>';continue;}
+      if(few&&!c[0]){h+='<td class="dimtxt" style="text-align:center'+on+'" title="too few WSPR stations near '+esc(r.name)+' to tell">?</td>';continue;}
+      const n=c[0],col=n>=w.open?"var(--good)":n>0?"var(--warn)":"";
+      h+='<td style="text-align:center'+on+(col?';color:'+col:'')+'" title="'+(n?n+" WSPR paths, mean SNR "+c[1]+" dB":"no WSPR paths")+
+        " between here and "+esc(r.name)+'">'+(n?(n>=w.open?"open ":"weak ")+n:"–")+'</td>';}
+    h+='</tr>';}
+  box.innerHTML=h+'</table>';
+  note.textContent="Paths of 1000 km or more in the amateur band nearest each HFDL band, with one end within "+
+    w.rx_km+" km of this receiver and the other within "+w.near_km+" km of the ground station: open is "+w.open+
+    " or more in "+w.window_min+" min. Faded rows have too few WSPR stations nearby to tell; · means the station has no frequency in that band."+
+    (cur?" The underlined column is the band the receiver is on.":"");
 }
 function drawMap(){
   if(!DATA)return;const d=DATA,host=document.getElementById("map");
@@ -109,7 +115,6 @@ function drawMap(){
   const pts=(heard.length?heard:st).map(s=>[s.lat,s.lon]).concat(d.positions.map(p=>[p.lat,p.lon]));
   if(rx)pts.push([rx.lat,rx.lon]);
   const m=worldMap(host,frame(pts,60),{maxH:520});
-  drawWspr(m,d.wspr);
   drawGrayline(m,d.now);
   const byId={};st.forEach(s=>byId[s.id]=s);
   // receiver -> stations heard: the HF paths this receiver measured
@@ -196,6 +201,7 @@ function render(d){
     const r=d.series.find(x=>x.hour===h);rows.push({h:h,label:ymdhm(h),tick:byDay?dayLabel(h):hourLabel(h),vals:r?r.bands:{}});}
   stackedBars(document.getElementById("perhour"),rows,bands,BAND_COLORS);
   drawSpaceWx(d.spacewx||{},rows);
+  drawWsprTable(d.wspr);
   // receiver
   const rx=d.receiver,rxh=document.getElementById("rx"),rxctl=document.getElementById("rxctl");
   if(RX_TARGET&&rx){

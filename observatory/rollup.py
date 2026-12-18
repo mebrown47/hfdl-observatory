@@ -139,9 +139,12 @@ def init_db(con):
             t INTEGER PRIMARY KEY, kp REAL, xray REAL, xray_max6h REAL, protons REAL,
             r INTEGER, s INTEGER, g INTEGER);
         CREATE TABLE IF NOT EXISTS kp3h (t INTEGER PRIMARY KEY, kp REAL);
-        -- WSPR (wspr.py): paths of 1000 km or more in each amateur band, each fetch
+        -- WSPR (wspr.py), each fetch: paths of 1000 km or more worldwide in each amateur band
+        -- (cells: no longer filled), and between this receiver's area and each ground station's
         CREATE TABLE IF NOT EXISTS wspr_band (
             t INTEGER, band INTEGER, paths INTEGER, cells INTEGER, snr REAL, PRIMARY KEY (t, band));
+        CREATE TABLE IF NOT EXISTS wspr_gs (
+            t INTEGER, gs INTEGER, band INTEGER, paths INTEGER, snr REAL, PRIMARY KEY (t, gs, band));
         """)
     con.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
 
@@ -295,9 +298,14 @@ class Ingest:
                              (int(kt), float(kp)))
 
     def wspr(self, w):
+        t = int(w["t"])
         for b, s in (w.get("bands") or {}).items():
             self.con.execute("INSERT OR REPLACE INTO wspr_band VALUES (?,?,?,?,?)",
-                             (int(w["t"]), int(b), s.get("paths"), s.get("cells"), s.get("snr")))
+                             (t, int(b), s.get("paths"), s.get("cells"), s.get("snr")))
+        for gs, bands in (w.get("gs") or {}).items():
+            for b, (paths, snr) in bands.items():
+                self.con.execute("INSERT OR REPLACE INTO wspr_gs VALUES (?,?,?,?,?)",
+                                 (t, int(gs), int(b), int(paths), snr))
 
     def add_listen(self, t0, t1, chans):
         while t0 < t1:
@@ -564,10 +572,14 @@ def main():
     a = ap.parse_args()
     t0 = time.time()
     # outside data, each at most every few minutes; their lines are folded in just below
-    for name, mod, off in (("spacewx", spacewx, a.no_spacewx), ("wspr", wspr, a.no_wspr)):
+    fetches = (("spacewx", a.no_spacewx, lambda: spacewx.refresh(a.archive)),
+               ("wspr", a.no_wspr, lambda: wspr.refresh(
+                   a.archive, list(systable.parse(a.system_table)["stations"].values()),
+                   wspr.station_from_settings())))      # the dashboard's --station, for its record
+    for name, off, fetch in fetches:
         if not off:
             try:
-                mod.refresh(a.archive)
+                fetch()
             except Exception as e:  # noqa: the counts matter more than these
                 print("%s: %s: %s" % (name, type(e).__name__, e), file=sys.stderr)
     n = rollup(a.archive, a.db, a.verbose, a.system_table)

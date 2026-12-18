@@ -735,56 +735,94 @@ class SpaceWeather(unittest.TestCase):
             shutil.rmtree(d)
 
 
-class WsprLayer(unittest.TestCase):
-    """wspr.py on a canned wspr.live answer: nothing here goes to the internet."""
-    ANSWER = {"data": [[10, 41, -73, 12, -18.0], [10, 43, -71, 3, -22.0], [14, 51, 1, 5, -15.0], [7, 1, 1, 2, -20.0]]}
+class WsprTable(unittest.TestCase):
+    """wspr.py on canned wspr.live answers: nothing here goes to the internet."""
+    WORLD = {"data": [[7, 30000, -16.2], [10, 9000, -19.0], [14, 7000, -19.2]]}
+    # ground station 4 (Riverhead): paths from the square around 37.5,-82.5 and from Europe
+    GS = {"data": [[4, 10, 37.5, -82.5, 40, -18.0], [4, 10, 37.5, -77.5, 8, -20.0], [4, 7, 52.5, 2.5, 300, -15.0],
+                   [4, 14, 37.5, -82.5, 3, -22.0], [2, 18, 37.5, -82.5, 2, -24.0], [2, 7, 22.5, -157.5, 40, -10.0]]}
+    HERE = {"lat": 37.0, "lon": -81.0}
+
+    def fetch(self, q):
+        return self.GS if "ARRAY JOIN" in q else self.WORLD
 
     def test_band_pairs(self):
         self.assertEqual({b: wspr.wspr_band(b) for b in (2, 3, 4, 5, 6, 8, 10, 11, 13, 15, 17, 21)},
                          {2: 3, 3: 3, 4: 5, 5: 5, 6: 7, 8: 10, 10: 10, 11: 10, 13: 14, 15: 14, 17: 18, 21: 21})
 
-    def test_query_sends_nothing_about_the_station(self):
-        self.assertNotIn("lat >", wspr.QUERY.replace("rx_lat", "").replace("tx_lat", ""))
-        self.assertIn("band IN (3,5,7,10,14,18,21)", wspr.QUERY)
+    def test_query_carries_only_ground_stations(self):
+        stations = list(systable.parse(None)["stations"].values())
+        q = wspr.gs_query(stations)
+        self.assertIn("(4,40.88,-72.64)", q)                  # Riverhead, public
+        self.assertEqual(q.count("),("), len(stations) - 1)
+        # everything refresh() sends, with the receiver somewhere unmistakable
+        sent, d = [], tempfile.mkdtemp()
+        try:
+            wspr.refresh(d, stations, {"lat": 12.3456, "lon": -98.7654},
+                         fetch=lambda q: (sent.append(q), self.fetch(q))[1], now=1797554000)
+        finally:
+            shutil.rmtree(d)
+        self.assertEqual(len(sent), 2)
+        self.assertFalse([q for q in sent if "12.3" in q or "98.7" in q])
 
-    def test_fetch_layer_and_rollup(self):
+    def test_station_from_settings(self):
+        self.assertEqual(wspr.station_from_settings("--port 8898 --station 37.0,-81.0"), self.HERE)
+        self.assertEqual(wspr.station_from_settings("--station=37.0,-81.0,300"), self.HERE)
+        self.assertIsNone(wspr.station_from_settings("--port 8898"))
+        self.assertIsNone(wspr.station_from_settings("--station 99,0"))
+
+    def test_fetch_table_and_rollup(self):
         d = tempfile.mkdtemp()
         try:
             archive, db = os.path.join(d, "archive"), os.path.join(d, "o.db")
-            self.assertTrue(wspr.refresh(archive, fetch=lambda: self.ANSWER, now=1797554000))
-            self.assertFalse(wspr.refresh(archive, fetch=lambda: self.ANSWER, now=1797554300))    # 10 min apart
-            lay = wspr.layer(archive, 8)
-            self.assertEqual((lay["band"], lay["name"], lay["cells"]), (10, "30 m", [[41, -73, 12, -18.0], [43, -71, 3, -22.0]]))
-            self.assertIsNone(wspr.layer(archive, None))
+            stations = list(systable.parse(None)["stations"].values())
+            self.assertTrue(wspr.refresh(archive, stations, self.HERE, fetch=self.fetch, now=1797554000))
+            self.assertFalse(wspr.refresh(archive, stations, self.HERE, fetch=self.fetch, now=1797554300))
+            t = wspr.table(archive, stations, self.HERE, 8)
+            self.assertEqual(t["current"], 10)
+            rows = {r["name"]: r for r in t["rows"]}
+            # Riverhead: 40 + 8 paths on 30 m from squares near here (SNR weighted), 3 on 20 m; Europe's are not ours
+            self.assertEqual(rows["Riverhead"]["cells"]["10"], [48, -18.3])
+            self.assertEqual(rows["Riverhead"]["cells"]["14"], [3, -22.0])
+            self.assertEqual(rows["Riverhead"]["cells"]["7"], [0, None])
+            self.assertEqual(rows["Riverhead"]["nearby"], 351)
+            self.assertEqual(rows["Molokai"]["cells"]["18"], [2, -24.0])
+            self.assertIsNone(rows["Riverhead"]["cells"]["5"] if 5 not in {systable.band_of(f)
+                              for f in systable.parse(None)["stations"][4]["freqs"]} else None)
+            self.assertTrue(wspr.table(archive, stations, None)["no_station"])
             rollup.rollup(archive, db)
             con = sqlite3.connect(db)
-            self.assertEqual(con.execute("SELECT band, paths, cells, snr FROM wspr_band WHERE paths > 0 ORDER BY band").fetchall(),
-                             [(7, 2, 1, -20.0), (10, 15, 2, -18.8), (14, 5, 1, -15.0)])
+            self.assertEqual(con.execute("SELECT band, paths FROM wspr_band ORDER BY band").fetchall(),
+                             [(7, 30000), (10, 9000), (14, 7000)])
+            self.assertEqual(con.execute("SELECT gs, band, paths, snr FROM wspr_gs ORDER BY gs, band").fetchall(),
+                             [(2, 18, 2, -24.0), (4, 10, 48, -18.3), (4, 14, 3, -22.0)])
             con.close()
             with open(os.path.join(archive, "receiver.json"), "w") as f:
                 json.dump({"band": 13, "written": int(time.time())}, f)
-            ov = api.overview(db, archive, systable.parse(None), 24, None)
-            self.assertEqual((ov["wspr"]["band"], ov["wspr"]["cells"]), (14, [[51, 1, 5, -15.0]]))
+            ov = api.overview(db, archive, systable.parse(None), 24, self.HERE)
+            self.assertEqual(ov["wspr"]["current"], 14)
+            self.assertEqual(ov["wspr"]["rows"][0]["name"], "Riverhead")
         finally:
             shutil.rmtree(d)
 
-    def test_offline_keeps_the_last_grid(self):
+    def test_offline_keeps_the_last_answer(self):
         d = tempfile.mkdtemp()
         old = os.environ.get("HFDL_WSPR")
         try:
             import contextlib
             import io
 
-            def down():
+            def down(q):
                 raise OSError("network is unreachable")
-            self.assertTrue(wspr.refresh(d, fetch=lambda: self.ANSWER, now=1797554000))
+            stations = list(systable.parse(None)["stations"].values())
+            self.assertTrue(wspr.refresh(d, stations, self.HERE, fetch=self.fetch, now=1797554000))
             with contextlib.redirect_stderr(io.StringIO()):
-                self.assertFalse(wspr.refresh(d, fetch=down, now=1797555000))
-            lay = wspr.layer(d, 10)
-            self.assertEqual(len(lay["cells"]), 2)
-            self.assertIn("unreachable", lay["error"])
+                self.assertFalse(wspr.refresh(d, stations, self.HERE, fetch=down, now=1797555000))
+            t = wspr.table(d, stations, self.HERE)
+            self.assertEqual({r["name"]: r for r in t["rows"]}["Riverhead"]["cells"]["10"][0], 48)
+            self.assertIn("unreachable", t["error"])
             os.environ["HFDL_WSPR"] = "off"
-            self.assertFalse(wspr.refresh(d, fetch=lambda: self.ANSWER, now=1797560000))
+            self.assertFalse(wspr.refresh(d, stations, self.HERE, fetch=self.fetch, now=1797560000))
         finally:
             if old is None:
                 os.environ.pop("HFDL_WSPR", None)

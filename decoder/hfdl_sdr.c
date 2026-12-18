@@ -82,10 +82,8 @@ static int run_airspyhf(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
         return 1;
     }
 
-    r = airspyhf_set_freq_double(dev, cfg->centre_hz);
-    if (r != AIRSPYHF_SUCCESS) {
-        r = airspyhf_set_freq(dev, (uint32_t)cfg->centre_hz);
-    }
+    /* whole hertz: airspyhf_set_freq_double() is missing from older libairspyhf */
+    r = airspyhf_set_freq(dev, (uint32_t)llround(cfg->centre_hz));
     if (r != AIRSPYHF_SUCCESS) {
         fprintf(stderr, "hfdl-rx: airspyhf_set_freq(%.1f) failed (%d)\n", cfg->centre_hz, r);
         airspyhf_close(dev);

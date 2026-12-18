@@ -150,7 +150,8 @@ def describe(s):
     # 3-hour Kp, or the estimate when it is higher: a storm still shows within minutes.
     kp = s.get("kp")
     last3 = (s.get("kp3") or [None])[-1]
-    if last3 and s["t"] - last3[0] < 6 * 3600:
+    ref = s.get("kp_t") or s.get("t")      # NOAA's time for the minute estimate, not the clock
+    if last3 and ref and ref - last3[0] < 6 * 3600:
         kp = last3[1] if kp is None else max(kp, last3[1])
     out.update(kp=kp, kp_minute=s.get("kp"), kp_word=kp_word(kp), flare=flare_class(s.get("xray")),
                flare_max6h=flare_class(s.get("xray_max6h")),

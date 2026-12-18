@@ -826,6 +826,12 @@ class Receiver:
             elif line and any(w in line.lower() for w in ("error", "fail", "not found", "no devices", "unable")):
                 log("[%s] %s" % (name, line))
 
+    # Seconds a decoder gets to stop by itself before it is killed. A SoapySDR radio
+    # gets longer: killing a program while the SDRplay API service is releasing an
+    # RSP can leave the service stuck for every program using it, other RSPs too.
+    STOP_GRACE = 5
+    STOP_GRACE_SOAPY = 20
+
     @staticmethod
     def _kill(p):
         if p.poll() is None:
@@ -837,8 +843,11 @@ class Receiver:
                 except OSError:
                     pass
             try:
-                p.wait(5)
+                p.wait(Receiver.STOP_GRACE)
             except subprocess.TimeoutExpired:
+                log("%s did not stop within %d s: killing it" % (
+                    os.path.basename(str(p.args[0] if isinstance(p.args, (list, tuple)) else p.args)),
+                    Receiver.STOP_GRACE))
                 try:
                     os.killpg(p.pid, signal.SIGKILL)
                 except OSError:
@@ -849,6 +858,8 @@ class Receiver:
 
     # -- the loop
     def run(self):
+        if self.a.soapysdr:
+            Receiver.STOP_GRACE = Receiver.STOP_GRACE_SOAPY
         a = self.a
         if a.iq_file:
             centre = a.centre

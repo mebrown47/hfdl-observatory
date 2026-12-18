@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <math.h>
+#include <pthread.h>
 #include <libacars/version.h>
 
 #define HFDL_RX_VERSION "0.2.0"
@@ -44,6 +45,28 @@ static void on_signal(int sig) {
     g_stop = 1;
 }
 
+/*
+ * --control-stdin: "tune ID CENTRE_KHZ CHAN_KHZ..." lines move the decoder to
+ * another band without closing the radio (so the SDRplay API service does not
+ * see a device released and selected again at each band change). The control
+ * thread only parks the request here; the capture thread picks it up in
+ * on_iq_block, asks the capture loop to tune the radio, then rebuilds the
+ * channelizer and demodulators and answers with an "hfdl_tuned" line.
+ * End of input (the receiver gone) stops the decoder.
+ */
+typedef struct {
+    pthread_mutex_t mu;
+    int gen;                    /* bumped by each tune line */
+    long long id;
+    double centre_hz;
+    double chans_hz[HFDL_MAX_CHANNELS];
+    int n_chans;
+} tune_request_t;
+
+static tune_request_t g_tune = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static int g_tune_req, g_tune_done, g_tune_ok;
+static double g_tune_hz;
+
 typedef struct {
     hfdl_channelizer_t *chz;
     hfdl_demod_t *demods[HFDL_MAX_CHANNELS];
@@ -52,8 +75,15 @@ typedef struct {
     double last_stats_t;
     double stats_interval;
     double centre_khz;
+    double sample_rate;
     bool verbose;
     FILE *out_fp;
+    /* retuning */
+    int tune_seen;              /* the last g_tune.gen taken up */
+    bool tuning;                /* waiting for the capture loop to tune the radio */
+    int tune_sent;              /* g_tune_req value asked for */
+    tune_request_t next;        /* the band being moved to */
+    double settle_until;        /* drop samples until then: the radio is settling */
 } app_ctx_t;
 
 static void on_frame(const hfdl_frame_t *frame, void *user_ctx) {
@@ -101,9 +131,125 @@ static void maybe_emit_stats(app_ctx_t *app, double now_t) {
     fflush(app->out_fp);
 }
 
+/* One line from fd 0 with read(2), not stdio: a thread blocked in fgets(stdin)
+   holds the stream's lock, and exit() would wait on it when it flushes streams */
+static bool read_control_line(char *line, size_t size) {
+    static char buf[8192];
+    static size_t have = 0;
+    for (;;) {
+        char *nl = memchr(buf, '\n', have);
+        if (nl) {
+            size_t n = (size_t)(nl - buf) + 1;
+            size_t keep = n < size ? n : size - 1;
+            memcpy(line, buf, keep);
+            line[keep] = '\0';
+            memmove(buf, buf + n, have - n);
+            have -= n;
+            return true;
+        }
+        if (have == sizeof(buf)) have = 0;      /* an absurdly long line: drop it */
+        ssize_t r = read(STDIN_FILENO, buf + have, sizeof(buf) - have);
+        if (r <= 0) return false;
+        have += (size_t)r;
+    }
+}
+
+static void *control_thread(void *arg) {
+    (void)arg;
+    char line[8192];
+    while (read_control_line(line, sizeof(line))) {
+        char *save = NULL;
+        char *w = strtok_r(line, " \t\r\n", &save);
+        if (!w) continue;
+        if (strcmp(w, "stop") == 0) break;
+        if (strcmp(w, "tune") != 0) {
+            fprintf(stderr, "hfdl-rx: control: unknown command '%s'\n", w);
+            continue;
+        }
+        tune_request_t t;
+        memset(&t, 0, sizeof(t));
+        char *id = strtok_r(NULL, " \t\r\n", &save);
+        char *centre = strtok_r(NULL, " \t\r\n", &save);
+        char *ch;
+        while ((ch = strtok_r(NULL, " \t\r\n", &save)) && t.n_chans < HFDL_MAX_CHANNELS) {
+            t.chans_hz[t.n_chans++] = strtod(ch, NULL) * 1000.0;
+        }
+        if (!id || !centre || t.n_chans == 0 || strtod(centre, NULL) <= 0.0) {
+            fprintf(stderr, "hfdl-rx: control: tune needs ID CENTRE_KHZ CHAN_KHZ...\n");
+            continue;
+        }
+        pthread_mutex_lock(&g_tune.mu);
+        g_tune.id = strtoll(id, NULL, 10);
+        g_tune.centre_hz = strtod(centre, NULL) * 1000.0;
+        memcpy(g_tune.chans_hz, t.chans_hz, sizeof(t.chans_hz));
+        g_tune.n_chans = t.n_chans;
+        g_tune.gen++;
+        pthread_mutex_unlock(&g_tune.mu);
+    }
+    g_stop = 1;     /* "stop", or the receiver is gone: don't keep the radio */
+    return NULL;
+}
+
+/* Tear the channels down and build them for app->next (the radio is already there) */
+static bool rebuild_channels(app_ctx_t *app) {
+    hfdl_demod_t *demods[HFDL_MAX_CHANNELS];
+    for (int i = 0; i < app->next.n_chans; i++) {
+        demods[i] = hfdl_demod_create(app->next.chans_hz[i], on_frame, app);
+    }
+    hfdl_channelizer_t *chz = hfdl_channelizer_create(app->sample_rate, app->next.centre_hz,
+                                                      app->next.chans_hz, app->next.n_chans,
+                                                      on_chan_samples, app);
+    if (!chz) {
+        for (int i = 0; i < app->next.n_chans; i++) hfdl_demod_destroy(demods[i]);
+        return false;
+    }
+    hfdl_channelizer_destroy(app->chz);
+    for (int i = 0; i < app->n_chans; i++) hfdl_demod_destroy(app->demods[i]);
+    app->chz = chz;
+    for (int i = 0; i < app->next.n_chans; i++) app->demods[i] = demods[i];
+    app->n_chans = app->next.n_chans;
+    app->centre_khz = app->next.centre_hz / 1000.0;
+    app->last_stats_t = 0.0;
+    return true;
+}
+
+static void tuned(app_ctx_t *app, bool ok, double t) {
+    if (ok && !rebuild_channels(app)) ok = false;
+    fprintf(app->out_fp, "{\"hfdl_tuned\":{\"t\":%.3f,\"id\":%lld,\"ok\":%s,\"centre_khz\":%.1f,\"channels\":[",
+            t, app->next.id, ok ? "true" : "false", app->centre_khz);
+    for (int i = 0; i < app->n_chans; i++) {
+        hfdl_chan_stats_t st;
+        hfdl_channelizer_get_stats(app->chz, i, &st);
+        fprintf(app->out_fp, "%s%.1f", i ? "," : "", st.freq_hz / 1000.0);
+    }
+    fprintf(app->out_fp, "]}}\n");
+    fflush(app->out_fp);
+    app->tuning = false;
+    app->settle_until = t + 0.3;
+}
+
 static void on_iq_block(const float complex *iq, size_t n_samples,
                         double start_time_sec, void *user_ctx) {
     app_ctx_t *app = (app_ctx_t *)user_ctx;
+    if (!app->tuning && __atomic_load_n(&g_tune.gen, __ATOMIC_ACQUIRE) != app->tune_seen) {
+        pthread_mutex_lock(&g_tune.mu);
+        app->next = g_tune;
+        app->tune_seen = g_tune.gen;
+        pthread_mutex_unlock(&g_tune.mu);
+        if (fabs(app->next.centre_hz - app->centre_khz * 1000.0) < 0.5) {
+            tuned(app, true, start_time_sec);           /* same centre: channels only */
+        } else {
+            g_tune_hz = app->next.centre_hz;
+            app->tune_sent = __atomic_add_fetch(&g_tune_req, 1, __ATOMIC_RELEASE);
+            app->tuning = true;
+            return;
+        }
+    }
+    if (app->tuning) {
+        if (__atomic_load_n(&g_tune_done, __ATOMIC_ACQUIRE) != app->tune_sent) return;   /* still moving */
+        tuned(app, __atomic_load_n(&g_tune_ok, __ATOMIC_RELAXED) != 0, start_time_sec);
+    }
+    if (start_time_sec < app->settle_until) return;
     hfdl_channelizer_feed(app->chz, iq, n_samples, start_time_sec);
     maybe_emit_stats(app, start_time_sec);
 }
@@ -128,6 +274,9 @@ static void usage(const char *prog) {
         "  --agc on|off                AGC setting (HF+ or SoapySDR)\n"
         "  --attenuation 0..8          HF+ attenuator (6 dB steps)\n"
         "  --iq-file PATH              Read IQ from file or '-' for stdin\n"
+        "  --control-stdin             Take commands on stdin: 'tune ID CENTRE_KHZ CHAN_KHZ...' moves to\n"
+        "                              another band without closing the radio (answered by an\n"
+        "                              hfdl_tuned line); 'stop' or end of input stops\n"
         "  --sample-format FMT         CF32 (default), CS16/CI16, CU8\n"
         "  --sample-rate HZ            Sample rate in Hz (default 768000)\n"
         "  --centerfreq KHZ            Centre frequency in kHz (required)\n"
@@ -160,6 +309,7 @@ int main(int argc, char **argv) {
     bool have_centre = false;
     double stats_interval = 0.0;
     bool verbose = false;
+    bool control_stdin = false;
 
     double chans_hz[HFDL_MAX_CHANNELS];
     int n_chans = 0;
@@ -258,6 +408,8 @@ int main(int argc, char **argv) {
                 p += 5;
                 if (strcmp(p, "-") != 0) out_path = p;
             }
+        } else if (strcmp(a, "--control-stdin") == 0) {
+            control_stdin = true;
         } else if (strcmp(a, "--utc") == 0) {
             /* always UTC */
         } else if (strcmp(a, "-v") == 0 || strcmp(a, "--verbose") == 0) {
@@ -275,6 +427,12 @@ int main(int argc, char **argv) {
 
     if (!have_centre || n_chans == 0) {
         fprintf(stderr, "hfdl-rx: --centerfreq and at least one channel frequency (kHz) are required\n");
+        return 2;
+    }
+
+    if (control_stdin && !scfg.use_airspyhf && !scfg.soapy_args
+            && (!scfg.iq_file || strcmp(scfg.iq_file, "-") == 0)) {
+        fprintf(stderr, "hfdl-rx: --control-stdin needs stdin, which --iq-file - takes\n");
         return 2;
     }
 
@@ -298,6 +456,7 @@ int main(int argc, char **argv) {
     app.n_chans = n_chans;
     app.stats_interval = stats_interval;
     app.centre_khz = scfg.centre_hz / 1000.0;
+    app.sample_rate = scfg.sample_rate;
     app.verbose = verbose;
     app.out_fp = out_fp;
     app.proto = hfdl_proto_create(&st, station_id, output_corrupted, output_mpdus, out_fp);
@@ -316,6 +475,19 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
 
+    if (control_stdin) {
+        scfg.tune_req = &g_tune_req;
+        scfg.tune_done = &g_tune_done;
+        scfg.tune_ok = &g_tune_ok;
+        scfg.tune_hz = &g_tune_hz;
+        pthread_t th;
+        if (pthread_create(&th, NULL, control_thread, NULL) != 0) {
+            fprintf(stderr, "hfdl-rx: cannot start the control thread\n");
+            return 1;
+        }
+        pthread_detach(th);
+    }
+
     int rc = hfdl_sdr_run(&scfg, &g_stop, on_iq_block, &app);
 
     /* Flush remaining buffered samples at EOF */
@@ -324,13 +496,13 @@ int main(int argc, char **argv) {
         clock_gettime(CLOCK_REALTIME, &ts);
         double end_t = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
         hfdl_channelizer_flush(app.chz, end_t);
-        for (int i = 0; i < n_chans; i++) {
+        for (int i = 0; i < app.n_chans; i++) {
             hfdl_demod_flush(app.demods[i]);
         }
     }
 
     hfdl_channelizer_destroy(app.chz);
-    for (int i = 0; i < n_chans; i++) {
+    for (int i = 0; i < app.n_chans; i++) {
         hfdl_demod_destroy(app.demods[i]);
     }
     hfdl_proto_destroy(app.proto);

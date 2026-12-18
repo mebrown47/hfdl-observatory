@@ -41,6 +41,17 @@ static double now_utc_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+/* A retune the callback asked for and the loop has not done yet */
+static bool tune_wanted(const hfdl_sdr_cfg_t *cfg) {
+    return cfg->tune_req && __atomic_load_n(cfg->tune_req, __ATOMIC_ACQUIRE)
+                            != __atomic_load_n(cfg->tune_done, __ATOMIC_ACQUIRE);
+}
+
+static void tune_finish(const hfdl_sdr_cfg_t *cfg, bool ok) {
+    __atomic_store_n(cfg->tune_ok, ok ? 1 : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(cfg->tune_done, __atomic_load_n(cfg->tune_req, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+}
+
 #ifdef HAVE_AIRSPYHF
 typedef struct {
     hfdl_iq_cb_t cb;
@@ -117,7 +128,15 @@ static int run_airspyhf(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
     }
 
     while (!*stop_flag && airspyhf_is_streaming(dev)) {
-        struct timespec sl = { 0, 50000000L }; /* 50 ms */
+        if (tune_wanted(cfg)) {
+            double hz = *cfg->tune_hz;
+            r = airspyhf_set_freq(dev, (uint32_t)llround(hz));
+            if (r != AIRSPYHF_SUCCESS) {
+                fprintf(stderr, "hfdl-rx: airspyhf_set_freq(%.1f) failed (%d)\n", hz, r);
+            }
+            tune_finish(cfg, r == AIRSPYHF_SUCCESS);
+        }
+        struct timespec sl = { 0, 20000000L }; /* 20 ms */
         nanosleep(&sl, NULL);
     }
 
@@ -380,6 +399,16 @@ static int run_soapysdr(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
             cb(buf, (size_t)r, t_start, user_ctx);
             consec_errs = 0;
             last_alive = now_mono_sec();
+            if (tune_wanted(cfg)) {
+                double hz = *cfg->tune_hz;
+                int fr = SoapySDRDevice_setFrequency(dev, SOAPY_SDR_RX, 0, hz, NULL);
+                if (fr != 0) {
+                    fprintf(stderr, "hfdl-rx: soapysdr setFrequency(%.1f) failed: %s\n",
+                            hz, SoapySDRDevice_lastError());
+                }
+                tune_finish(cfg, fr == 0);
+                last_alive = now_mono_sec();
+            }
         } else if (r == SOAPY_SDR_OVERFLOW) {
             last_alive = now_mono_sec();
         } else if (r != SOAPY_SDR_TIMEOUT) {
@@ -565,6 +594,9 @@ static int run_file(const hfdl_sdr_cfg_t *cfg, volatile int *stop_flag,
             : (t_file_start + (double)sample_idx / cfg->sample_rate);
         cb(iq, got, t_start, user_ctx);
         sample_idx += got;
+        if (tune_wanted(cfg)) {
+            tune_finish(cfg, true);     /* a recording: only the channels change */
+        }
     }
 
     free(raw);

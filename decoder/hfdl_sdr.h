@@ -43,6 +43,18 @@ typedef struct {
 
     const char *iq_file;        /* path or "-" for stdin */
     hfdl_iq_fmt_t fmt;
+
+    /*
+     * Retuning in place (hfdl-rx --control-stdin); NULL pointers: none. The IQ
+     * callback sets *tune_hz and raises *tune_req; the capture loop tunes the
+     * radio between blocks, sets *tune_ok to 1 or 0 and copies *tune_req to
+     * *tune_done. Read and written with __atomic builtins: on the Airspy HF+
+     * the callback and the loop run on different threads.
+     */
+    int *tune_req;
+    int *tune_done;
+    int *tune_ok;
+    double *tune_hz;
 } hfdl_sdr_cfg_t;
 
 typedef void (*hfdl_iq_cb_t)(const float complex *iq, size_t n_samples,

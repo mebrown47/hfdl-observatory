@@ -125,6 +125,7 @@ so the first hours visit quiet bands too.
 | Symptom | Likely cause |
 | --- | --- |
 | `--list-devices` shows no `driver=sdrplay` | SDRplay API not installed or its service not running (`sudo systemctl restart sdrplay`), SoapySDRPlay3 missing, or another program holds the radio. A `driver=miri` line for the RSP1A only means SoapyMiri recognises it; it cannot drive it on HF |
+| The API service gets stuck while another program uses a second RSP | the receiver retunes its RSP between bands without closing it (`--retune`, on by default for SoapySDR radios); if it still happens, note the time and look in the receiver's log for `did not stop within` or `retune:` lines just before |
 | Log repeats `soapysdr sent no samples for 10 s` | the API service hung or the radio dropped off USB: `sudo systemctl restart sdrplay`, check the cable and power |
 | Receiver picks an HF+ or another radio | name it: `--soapysdr driver=sdrplay` (and `--serial N` with several) in `HFDL_ARGS`; the SDRplay defaults still apply |
 | `--probe` says it gave up after 30 s | that SoapySDR module stopped answering; what it printed before is still valid |

@@ -735,6 +735,168 @@ class SpaceWeather(unittest.TestCase):
             shutil.rmtree(d)
 
 
+FAKE_DECODER = r"""#!/usr/bin/env python3
+# A stand-in hfdl-rx for the retune tests: acknowledges "tune" lines on stdin
+import json, os, sys, time
+if "--help" in sys.argv:
+    print("  --control-stdin   take commands on stdin"); sys.exit(0)
+if "--version" in sys.argv:
+    print("hfdl-rx 0.2.0-test (libacars 2.2.1)"); sys.exit(0)
+a = sys.argv
+centre = float(a[a.index("--centerfreq") + 1])
+def pdu(khz):
+    print(json.dumps({"hfdl": {"t": {"sec": time.time()}, "freq": khz * 1000}}), flush=True)
+pdu(centre)
+for line in sys.stdin:
+    w = line.split()
+    if w and w[0] == "tune":
+        ok = not os.environ.get("FAKE_TUNE_FAIL")
+        print(json.dumps({"hfdl_tuned": {"t": time.time(), "id": int(w[1]), "ok": ok,
+                                          "centre_khz": float(w[2]), "channels": [float(x) for x in w[3:]]}}), flush=True)
+        if ok:
+            pdu(float(w[2]))
+"""
+
+
+class Retune(unittest.TestCase):
+    """Band changes by retuning the running decoder (--control-stdin) instead of a new one."""
+
+    def args(self, d, decoder, retune="auto"):
+        class Args:
+            band = "auto"
+            bands = "6,8"
+            dwell = 15
+            probe_mins = 0
+            centre = None
+            channels = ""
+            archive = d
+            udp = []
+            station_id = ""
+            system_table = os.path.abspath(systable.DEFAULT_PATH)
+            dumphfdl = ""
+            serial = ""
+            lna = False
+            agc = None
+            attenuation = None
+            soapysdr = "driver=sdrplay"
+            gain = None
+            gain_elements = ""
+            bandwidth = None
+            antenna = ""
+            soapy_settings = ""
+            ppm = None
+            source_cmd = ""
+            iq_file = ""
+            rate = 2000000
+            format = "cf32"
+            debug = False
+            verbose = False
+        Args.decoder = decoder
+        Args.retune = retune
+        return Args()
+
+    def fake(self, d):
+        path = os.path.join(d, "hfdl-rx")
+        with open(path, "w") as f:
+            f.write(FAKE_DECODER)
+        os.chmod(path, 0o755)
+        return path
+
+    def two_bands(self, r):
+        nxt = lambda *a, **k: 8  # noqa: E731
+        n1, b1 = r.run_band(6, 6613.0, [6559.0, 6661.0], 1, nxt)
+        pid1 = r.live["p"].pid if r.live else None
+        n2, b2 = r.run_band(8, 8902.5, [8912.0, 8927.0], 1, lambda *a, **k: 6)
+        pid2 = r.live["p"].pid if r.live else None
+        r.stop.set()
+        r._drop_live()
+        return (n1, b1, pid1), (n2, b2, pid2)
+
+    def test_soapysdr_keeps_one_decoder(self):
+        d = tempfile.mkdtemp()
+        try:
+            r = hfdl_receiver.Receiver(self.args(d, self.fake(d)))
+            self.assertTrue(r.retune)
+            self.assertIn("--control-stdin", r.command(6613.0, [6661.0])[1])
+            (n1, b1, pid1), (n2, b2, pid2) = self.two_bands(r)
+            self.assertEqual((n1, b1, n2, b2), (1, 8, 1, 6))     # one PDU from each band's start
+            self.assertIsNotNone(pid1)
+            self.assertEqual(pid1, pid2)
+        finally:
+            shutil.rmtree(d)
+
+    def test_failed_retune_starts_a_new_decoder(self):
+        d = tempfile.mkdtemp()
+        os.environ["FAKE_TUNE_FAIL"] = "1"
+        try:
+            r = hfdl_receiver.Receiver(self.args(d, self.fake(d)))
+            (n1, _, pid1), (n2, _, pid2) = self.two_bands(r)
+            self.assertEqual((n1, n2), (1, 1))
+            self.assertNotEqual(pid1, pid2)
+        finally:
+            os.environ.pop("FAKE_TUNE_FAIL", None)
+            shutil.rmtree(d)
+
+    def test_off_and_hf_plus_restart_per_band(self):
+        d = tempfile.mkdtemp()
+        try:
+            r = hfdl_receiver.Receiver(self.args(d, self.fake(d), retune="off"))
+            self.assertFalse(r.retune)
+            self.assertNotIn("--control-stdin", r.command(6613.0, [6661.0])[1])
+            (n1, _, pid1), (n2, _, _) = self.two_bands(r)
+            self.assertEqual((n1, n2, pid1), (1, 1, None))      # nothing kept between bands
+            a = self.args(d, self.fake(d))
+            a.soapysdr = ""
+            self.assertFalse(hfdl_receiver.Receiver(a).retune)  # auto: SoapySDR radios only
+        finally:
+            shutil.rmtree(d)
+
+    @unittest.skipUnless(os.path.exists(os.path.join(HERE, "..", "decoder", "hfdl-rx")), "decoder not built")
+    def test_decoder_tunes_a_running_input(self):
+        """hfdl-rx --control-stdin: a tune between two halves of a recording takes effect, then EOF ends it"""
+        import struct
+        import random
+        d = tempfile.mkdtemp()
+        try:
+            fifo = os.path.join(d, "iq")
+            os.mkfifo(fifo)
+            rnd = random.Random(1)
+            half = struct.pack("<%df" % (2 * 96000), *[rnd.gauss(0, 0.01) for _ in range(2 * 96000)])
+            p = subprocess.Popen([os.path.join(HERE, "..", "decoder", "hfdl-rx"), "--control-stdin",
+                                  "--iq-file", fifo, "--sample-format", "CF32", "--sample-rate", "192000",
+                                  "--centerfreq", "8901", "--stats-interval", "0.1", "8957"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            out = open(fifo, "wb")
+            out.write(half)
+            out.flush()
+            chans = []
+            for line in p.stdout:                       # stats from the first half
+                d1 = json.loads(line)
+                if "hfdl_stats" in d1:
+                    chans.append([c["freq_khz"] for c in d1["hfdl_stats"]["channels"]])
+                    break
+            p.stdin.write("tune 3 8901 8912 8927\n")
+            p.stdin.flush()
+            time.sleep(0.3)
+            out.write(half)
+            out.close()
+            acks = []
+            for line in p.stdout:
+                d1 = json.loads(line)
+                if "hfdl_tuned" in d1:
+                    acks.append(d1["hfdl_tuned"])
+                elif "hfdl_stats" in d1:
+                    chans.append([c["freq_khz"] for c in d1["hfdl_stats"]["channels"]])
+            p.stdin.close()
+            self.assertEqual(p.wait(timeout=10), 0)
+            p.stdout.close()
+            self.assertEqual([(a["id"], a["ok"], a["channels"]) for a in acks], [(3, True, [8912.0, 8927.0])])
+            self.assertEqual(chans[0], [8957.0])
+            self.assertEqual(chans[-1], [8912.0, 8927.0])
+        finally:
+            shutil.rmtree(d)
+
+
 class WsprTable(unittest.TestCase):
     """wspr.py on canned wspr.live answers: nothing here goes to the internet."""
     WORLD = {"data": [[7, 30000, -16.2], [10, 9000, -19.0], [14, 7000, -19.2]]}

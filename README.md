@@ -121,6 +121,18 @@ dawn, is found. `--bands` limits the choice; at a site
 with local noise below 11 MHz, `--bands 21,17,13,11` stops it spending time
 there.
 
+**Changing band without closing the radio** (`--retune`). For SoapySDR radios
+(SDRplay RSPs and the like) the receiver keeps one `hfdl-rx` running and moves
+it to the next band with a `tune` line on its standard input
+(`--control-stdin`): the radio is retuned between sample blocks and the
+channels are rebuilt, in well under a second, and the SDRplay API service
+never sees the RSP released and selected again. Opening and closing an RSP at
+every band change, and killing a decoder while the service was releasing it,
+could leave the service stuck for every program using it. If a retune fails or
+is not answered within 15 s, the receiver starts a new decoder as before.
+`--retune on` does the same for the Airspy HF+, which has always been fine
+with a new decoder per band; `--retune off` goes back to that for any radio.
+
 **What it writes.** dumphfdl's JSON, unchanged, one PDU per line. The
 receiver adds its own `{"receiver": ...}` lines when it starts and stops a
 band and every minute: which channels it was listening to, and when. That is

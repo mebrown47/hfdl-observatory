@@ -32,6 +32,7 @@ Band choice (--band auto):
 import argparse
 import json
 import os
+import queue
 import re
 import shlex
 import signal
@@ -105,6 +106,15 @@ def find_decoder(given=""):
 
 # Backwards-compatible aliases
 find_dumphfdl = find_decoder
+
+
+def decoder_can_retune(path, env=None):
+    """Whether the decoder takes --control-stdin (tune to another band without closing the radio)."""
+    try:
+        r = subprocess.run([path, "--help"], capture_output=True, text=True, timeout=5, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--control-stdin" in r.stdout + r.stderr
 
 
 def decoder_version(path, env=None):
@@ -484,6 +494,15 @@ class Receiver:
             a.rate = 2000000 if a.soapysdr else RATE
         self.stop = threading.Event()
         self.procs = []
+        # Retune in place: one decoder kept across band changes, moved by "tune" lines.
+        # auto: for SoapySDR radios (each restart there makes the SDRplay API service
+        # release and select the RSP again); on: the HF+ too; off: a new decoder per band.
+        self.retune = (self.native and not a.iq_file and not a.source_cmd
+                       and getattr(a, "retune", "auto") in ("on", "auto")
+                       and (getattr(a, "retune", "auto") == "on" or bool(a.soapysdr))
+                       and decoder_can_retune(self.decoder, self.env))
+        self.live = None         # the decoder kept across bands: {"p", "q", "src", "name"}
+        self._tune_id = 0
         self.active_bands = {}   # band -> last unix time seen advertised in an SPDU
         self.channel_stats = {}  # "%.1f" % freq_khz -> {noise_dbfs, power_dbfs, peak_dbfs}
         self.auto_bands = [int(b) for b in a.bands.split(",")] if a.bands else list(DEFAULT_AUTO_BANDS)
@@ -619,6 +638,8 @@ class Receiver:
             cmd += ["--output-corrupted-pdus"]
         if a.verbose and self.native:
             cmd += ["--verbose"]
+        if self.retune and src is None:
+            cmd += ["--control-stdin"]
         cmd += ["%g" % f for f in chans]
         return src, cmd
 
@@ -636,32 +657,138 @@ class Receiver:
         payload.update(extra)
         self.archive.write(json.dumps({"receiver": payload}, separators=(",", ":")), t)
 
-    def run_band(self, band, centre, chans, seconds, decide=None, probe_secs=0):
-        """Decode one band until stopped or the input ends, or, with `seconds`,
-        in dwells of that long. If `probe_secs` > 0 and 0 PDUs arrive by then,
-        cut the dwell short so closed bands don't waste a full 15 min dwell."""
-        src_cmd, dec_cmd = self.command(centre, chans)
-        log("band %s: centre %g kHz, %d channels: %s" % (band, centre, len(chans), " ".join("%g" % c for c in chans)))
+    def _start_decoder(self, src_cmd, dec_cmd):
+        """A new decoder (and source); its stdout lines go to a queue, then None at its end."""
         src = None
         try:
             if src_cmd:
                 src = subprocess.Popen(src_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        start_new_session=True)
-            dec = subprocess.Popen(dec_cmd, stdin=src.stdout if src else subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   env=self.env, start_new_session=True)
+            stdin = src.stdout if src else (subprocess.PIPE if self.retune else subprocess.DEVNULL)
+            dec = subprocess.Popen(dec_cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, env=self.env, start_new_session=True)
         except OSError as e:
             log("cannot start: %s" % e)
             if src:
                 self._kill(src)
-            return -1, None
+            return None
         if src:
             src.stdout.close()
         self.procs = [p for p in (src, dec) if p]
-        dec_name = os.path.basename(dec_cmd[0])
-        threading.Thread(target=self._drain, args=(dec.stderr, dec_name), daemon=True).start()
+        q = queue.Queue()
+
+        def read():
+            for line in dec.stdout:
+                q.put(line)
+            q.put(None)
+        threading.Thread(target=read, daemon=True).start()
+        name = os.path.basename(dec_cmd[0])
+        threading.Thread(target=self._drain, args=(dec.stderr, name), daemon=True).start()
         if src:
             threading.Thread(target=self._drain, args=(src.stderr, os.path.basename(src_cmd[0])), daemon=True).start()
+        return {"p": dec, "q": q, "src": src, "name": name, "src_name": src_cmd[0] if src_cmd else None}
+
+    def _retune(self, live, centre, chans, timeout=15):
+        """Move the running decoder to another band; True once it says it is there. PDUs
+        still coming from the old band meanwhile are kept but not counted for the new one."""
+        self._tune_id += 1
+        tid = self._tune_id
+        try:
+            live["p"].stdin.write("tune %d %g %s\n" % (tid, centre, " ".join("%g" % c for c in chans)))
+            live["p"].stdin.flush()
+        except (OSError, ValueError) as e:
+            log("retune: cannot reach the decoder (%s)" % e)
+            return False
+        end = time.time() + timeout
+        while time.time() < end and not self.stop.is_set():
+            try:
+                line = live["q"].get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if line is None:
+                live["q"].put(None)
+                log("retune: the decoder ended")
+                return False
+            obj = self._parse(line)
+            if obj is None:
+                continue
+            if "hfdl_tuned" in obj:
+                t = obj["hfdl_tuned"]
+                if t.get("id") != tid:
+                    continue
+                if not t.get("ok"):
+                    log("retune: the radio did not take %g kHz" % centre)
+                    return False
+                return True
+            if "hfdl" in obj:
+                self._keep(line, obj["hfdl"])
+        log("retune: no answer from the decoder in %d s" % timeout)
+        return False
+
+    @staticmethod
+    def _parse(line):
+        line = line.strip()
+        if not line.startswith("{"):
+            return None
+        try:
+            return json.loads(line)
+        except ValueError:
+            return None
+
+    def _keep(self, line, h):
+        """Archive and pass on one decoded PDU."""
+        t = (h.get("t") or {}).get("sec") or time.time()
+        line = line.strip()
+        self.archive.write(line, t)
+        self.udp.send(line)
+        if self.bs:
+            self.bs.send_positions(self.tracker.positions(h))
+        return t
+
+    @staticmethod
+    def _close_pipes(p):
+        """After a decoder has ended: its stderr is left to the thread still draining it."""
+        for f in (p.stdin, p.stdout):
+            try:
+                if f:
+                    f.close()
+            except (OSError, ValueError):
+                pass
+
+    def _drop_live(self):
+        if self.live:
+            for p in reversed(self.procs):
+                self._kill(p)
+            self.live["p"].wait()
+            self._close_pipes(self.live["p"])
+            self.live = None
+
+    def run_band(self, band, centre, chans, seconds, decide=None, probe_secs=0):
+        """Decode one band until stopped or the input ends, or, with `seconds`,
+        in dwells of that long. If `probe_secs` > 0 and 0 PDUs arrive by then,
+        cut the dwell short so closed bands don't waste a full 15 min dwell.
+        With retuning, the decoder is kept running for the next band."""
+        src_cmd, dec_cmd = self.command(centre, chans)
+        live = self.live if (self.live and self.live["p"].poll() is None) else None
+        how = "starting the decoder"
+        if live:
+            if self._retune(live, centre, chans):
+                how = "retuned in place"
+            else:
+                self._drop_live()
+                live = None
+                how = "starting the decoder again"
+        if not live:
+            self.live = None
+            live = self._start_decoder(src_cmd, dec_cmd)
+            if not live:
+                return -1, None
+            if self.retune:
+                self.live = live
+        log("band %s: centre %g kHz, %d channels: %s%s" % (
+            band, centre, len(chans), " ".join("%g" % c for c in chans),
+            " (%s)" % how if self.retune else ""))
+        dec, src, q, dec_name = live["p"], live["src"], live["q"], live["name"]
         t0 = time.time()
         active_now = sorted(self.current_active_bands())
         with self.lock:
@@ -676,10 +803,11 @@ class Receiver:
         n = 0
         last_beat = t0
         dwell = {"t0": t0, "n0": 0, "hour": time.gmtime(t0).tm_hour, "next": None, "locked": False}
+        done = threading.Event()        # the band is over (the decoder may keep running)
 
         def watchdog():
             nonlocal last_beat
-            while not self.stop.is_set() and dec.poll() is None:
+            while not self.stop.is_set() and dec.poll() is None and not done.is_set():
                 now = time.time()
                 ctrl = self._poll_control() if not self.a.iq_file else None
                 if ctrl:
@@ -729,45 +857,61 @@ class Receiver:
                     last_beat = now
                 self.write_status()
                 time.sleep(0.5)
-            for p in reversed(self.procs):
-                self._kill(p)
+            # another band next and a decoder that can be retuned: leave it running
+            if not (self.retune and dwell["next"] is not None and not self.stop.is_set()):
+                for p in reversed(self.procs):
+                    self._kill(p)
+            done.set()
         threading.Thread(target=watchdog, daemon=True).start()
 
-        for line in dec.stdout:
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
+        def kept():
+            """The band is over and the decoder stays for the next one."""
+            return done.is_set() and self.retune and dwell["next"] is not None \
+                and not self.stop.is_set() and dec.poll() is None
+
+        ended = False                   # the decoder's output ended
+        while True:
             try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
-            if "hfdl_stats" in obj:
+                line = q.get(timeout=0.5)
+            except queue.Empty:
+                if kept():
+                    break               # what it still sends is read by the next band's retune
+                continue                # otherwise read to the end of its output
+            if line is None:
+                ended = True
+                break
+            obj = self._parse(line)
+            if obj is not None and "hfdl_stats" in obj:
                 self._note_stats(obj["hfdl_stats"])
                 self.write_status()
-                continue
-            h = obj.get("hfdl")
-            if not h:
-                continue
-            t = (h.get("t") or {}).get("sec") or time.time()
-            self.archive.write(line, t)
-            self.udp.send(line)
-            if self.bs:
-                self.bs.send_positions(self.tracker.positions(h))
-            n += 1
-            self.note(h, t)
-            if time.time() - last_beat >= HEARTBEAT and not self.a.iq_file:
-                self.mark("heartbeat", band, centre, chans, pdus=n)
-                last_beat = time.time()
-            self.write_status()
-        for p in reversed(self.procs):
-            self._kill(p)
-        rc = dec.wait()
+            elif obj is not None and obj.get("hfdl"):
+                h = obj["hfdl"]
+                t = self._keep(line, h)
+                n += 1
+                self.note(h, t)
+                if time.time() - last_beat >= HEARTBEAT and not self.a.iq_file:
+                    self.mark("heartbeat", band, centre, chans, pdus=n)
+                    last_beat = time.time()
+                self.write_status()
+            if kept():
+                break
+        done.set()
+        keep = not ended and kept()
+        rc = None
+        if keep:
+            pass                        # the next run_band retunes it
+        else:
+            for p in reversed(self.procs):
+                self._kill(p)
+            rc = dec.wait()
+            self._close_pipes(dec)
+            self.live = None
         if not self.a.iq_file:
             self.mark("stop", band, centre, chans, pdus=n, seconds=round(time.time() - t0))
         asked = self.stop.is_set() or dwell["next"] is not None
         if src and not asked and src.poll() not in (0, None, -signal.SIGTERM, -signal.SIGKILL):
-            log("%s exited with status %s" % (src_cmd[0], src.returncode))
-        if rc not in (0, -signal.SIGTERM, -signal.SIGKILL):
+            log("%s exited with status %s" % (live["src_name"], src.returncode))
+        if rc is not None and rc not in (0, -signal.SIGTERM, -signal.SIGKILL):
             log("%s %s with status %s" % (dec_name, "crashed while stopping" if asked else "exited", rc))
         return n, dwell["next"]
 
@@ -992,6 +1136,9 @@ def main():
                     "(added to the device args as serial=...; see decoder/hfdl-rx --list-devices)")
     ap.add_argument("--lna", action="store_true", help="HF+ preamplifier on")
     ap.add_argument("--agc", choices=["on", "off"], default=None, help="AGC setting (HF+ or SoapySDR)")
+    ap.add_argument("--retune", choices=["auto", "on", "off"], default="auto",
+                    help="change band by retuning the running decoder instead of starting a new one: "
+                         "auto (default) for SoapySDR radios such as SDRplay RSPs, on for the HF+ too, off never")
     ap.add_argument("--attenuation", type=int, default=None, help="HF+ attenuator 0..8 (6 dB steps)")
     ap.add_argument("--soapysdr", default="", help="SoapySDR device args, e.g. driver=sdrplay (default: auto-detected; "
                     "see decoder/hfdl-rx --list-devices)")

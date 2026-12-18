@@ -10,6 +10,7 @@ wrote them with --output-mpdus --output-corrupted-pdus.
     python3 -m unittest discover -s tests
 """
 
+import glob
 import json
 import os
 import shutil
@@ -25,6 +26,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "observatory"))
 sys.path.insert(0, os.path.join(HERE, ".."))
 import api  # noqa: E402
 import basestation  # noqa: E402
+import spacewx  # noqa: E402
 import rollup  # noqa: E402
 import systable  # noqa: E402
 import hfdl_receiver  # noqa: E402
@@ -641,6 +643,95 @@ class OddRecords(unittest.TestCase):
               "gs_status": [{"gs": {"type": "Ground station", "id": 4}, "freqs": [{"id": 2, "freq": 13276.0}, {"id": 7}]}]}
         line = api.summarize({"t": {"sec": 1}, "freq": 13276000, "spdu": sp}, systable.parse(None))
         self.assertTrue(line["what"].endswith("13276"))
+
+
+class SpaceWeather(unittest.TestCase):
+    """spacewx.py on canned NOAA answers: nothing here goes to the internet."""
+    FEEDS = {
+        "json/planetary_k_index_1m.json": [{"time_tag": "2026-12-18T00:19:00", "kp_index": 5, "estimated_kp": 5.33}],
+        "products/noaa-planetary-k-index.json": [
+            {"time_tag": "2026-12-17T18:00:00", "Kp": 2.33, "a_running": 9, "station_count": 7},
+            {"time_tag": "2026-12-17T21:00:00", "Kp": 5.67, "a_running": 9, "station_count": 7}],
+        "json/goes/primary/xrays-6-hour.json": [
+            {"time_tag": "2026-12-17T22:00:00Z", "flux": 2.5e-5, "energy": "0.1-0.8nm"},
+            {"time_tag": "2026-12-17T22:00:00Z", "flux": 3e-6, "energy": "0.05-0.4nm"},
+            {"time_tag": "2026-12-18T00:20:00Z", "flux": 1.8e-7, "energy": "0.1-0.8nm"}],
+        "json/goes/primary/integral-protons-6-hour.json": [
+            {"time_tag": "2026-12-18T00:20:00Z", "flux": 0.29, "energy": ">=10 MeV"}],
+        "products/noaa-scales.json": {"0": {"R": {"Scale": "0"}, "S": {"Scale": "0"}, "G": {"Scale": "1"}}},
+    }
+
+    def fetch(self, path):
+        return json.loads(json.dumps(self.FEEDS[path]))
+
+    def test_scales(self):
+        self.assertEqual(spacewx.flare_class(1.8e-7), "B1.8")
+        self.assertEqual(spacewx.flare_class(2.5e-5), "M2.5")
+        self.assertEqual(spacewx.flare_class(1.2e-4), "X1.2")
+        self.assertEqual([spacewx.r_scale(x) for x in (9e-6, 1e-5, 5e-5, 1e-4, 1e-3, 2e-3)], [0, 1, 2, 3, 4, 5])
+        self.assertEqual([spacewx.g_scale(k) for k in (4.67, 5.0, 5.67, 9.0)], [0, 1, 1, 5])
+        self.assertEqual([spacewx.s_scale(p) for p in (0.3, 10, 150)], [0, 1, 2])
+
+    def test_snapshot_archive_and_rollup(self):
+        d = tempfile.mkdtemp()
+        try:
+            archive, db = os.path.join(d, "archive"), os.path.join(d, "o.db")
+            self.assertTrue(spacewx.refresh(archive, fetch=self.fetch, now=1797553700))
+            self.assertFalse(spacewx.refresh(archive, fetch=self.fetch, now=1797553800))    # 5 min apart
+            now = spacewx.describe(spacewx.read_latest(archive))
+            self.assertEqual((now["kp"], now["kp_word"], now["G"], now["R"], now["S"]), (5.67, "storm", 1, 0, 0))
+            self.assertEqual(now["kp_minute"], 5.33)
+            self.assertEqual((now["flare"], now["flare_max6h"]), ("B1.8", "M2.5"))
+            rollup.rollup(archive, db)
+            con = sqlite3.connect(db)
+            self.assertEqual(con.execute("SELECT t, kp FROM kp3h ORDER BY t").fetchall(),
+                             [(1797530400, 2.33), (1797541200, 5.67)])
+            con.close()
+            # NOAA revises a 3-hour value: the newer one stands
+            self.FEEDS = dict(self.FEEDS)
+            self.FEEDS["products/noaa-planetary-k-index.json"] = [
+                {"time_tag": "2026-12-17T21:00:00", "Kp": 5.33, "a_running": 9, "station_count": 8}]
+            self.assertTrue(spacewx.refresh(archive, fetch=self.fetch, now=1797554100))
+            rollup.rollup(archive, db)
+            sw = api.space_weather(api.connect(db), archive, 1797530400)
+            self.assertEqual(sw["kp3h"], [[1797530400, 2.33], [1797541200, 5.33]])
+            self.assertEqual(sw["xray_hour"][0][1], 2.5e-5)
+        finally:
+            shutil.rmtree(d)
+
+    def test_minute_estimate_after_a_boundary(self):
+        """just after 00Z the minute estimate is 0: the 3-hour value is shown"""
+        s = {"t": 1797553700, "kp": 0.0, "kp3": [[1797541200, 2.33]]}
+        self.assertEqual(spacewx.describe(s)["kp"], 2.33)
+        s["kp"] = 6.0
+        self.assertEqual((spacewx.describe(s)["kp"], spacewx.describe(s)["G"]), (6.0, 2))
+
+    def test_first_reading_fills_in_the_week(self):
+        week = [{"time_tag": "2026-12-%02dT%02d:00:00" % (11 + i // 8, 3 * (i % 8)), "Kp": 1.0} for i in range(56)]
+        feeds = dict(self.FEEDS, **{"products/noaa-planetary-k-index.json": week})
+        self.assertEqual(len(spacewx.snapshot(lambda p: feeds[p], None)["kp3"]), 56)
+        self.assertEqual(len(spacewx.snapshot(lambda p: feeds[p])["kp3"]), spacewx.KEEP_KP3)
+
+    def test_offline_and_switched_off(self):
+        d = tempfile.mkdtemp()
+        old = os.environ.get("HFDL_SPACEWX")
+        try:
+            def down(path):
+                raise OSError("network is unreachable")
+            import contextlib
+            import io
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(spacewx.refresh(d, fetch=down, now=1797553700))
+            self.assertIsNone(api.space_weather(sqlite3.connect(":memory:"), d, 0)["now"])
+            self.assertEqual(glob.glob(os.path.join(d, "*.jsonl")), [])
+            os.environ["HFDL_SPACEWX"] = "off"
+            self.assertFalse(spacewx.refresh(d, fetch=self.fetch, now=1797560000))
+        finally:
+            if old is None:
+                os.environ.pop("HFDL_SPACEWX", None)
+            else:
+                os.environ["HFDL_SPACEWX"] = old
+            shutil.rmtree(d)
 
 
 class TextPosition(unittest.TestCase):

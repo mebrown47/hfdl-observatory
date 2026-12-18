@@ -153,7 +153,7 @@ with `{freq_mhz}`, `{freq_khz}`, `{freq_hz}` and `{rate}` filled in; give
 ## The dashboard
 
 Python 3 standard library only, no external assets, so it runs on a headless
-receiver with no internet. The map is Natural Earth's (from vdl2-observatory's
+receiver with no internet (only the space-weather line needs it, below). The map is Natural Earth's (from vdl2-observatory's
 `data/outlines.json`), drawn equirectangular. When the frame crosses the date
 line (the Pacific stations), the map is drawn across it.
 
@@ -162,7 +162,8 @@ line (the Pacific stations), the map is drawn across it.
   (heard here, on the air, or neither) with great-circle paths from the
   receiver to each station heard and from each aircraft position to its
   station; per-station and per-channel tables (CRC failures, SNR percentiles,
-  bit rates, hours listened); and a live feed read straight from the archive.
+  bit rates, hours listened); a live feed read straight from the archive; and
+  space weather, below.
 - **Propagation** (`/propagation`): for each ground-station frequency, the
   share of listened hours in which it was heard, by UTC hour of day, over 1 to 90
   days. Below that, the aircraft's view: an aircraft logging on reports which
@@ -184,6 +185,19 @@ line (the Pacific stations), the map is drawn across it.
 A logon confirm pairs that id with the ICAO address, and the rollup keeps the
 pairing for 6 hours, so later traffic under the id is attributed to the
 aircraft.
+
+**Space weather.** A line under the totals gives NOAA SWPC's planetary K index,
+the storm scales (G geomagnetic, R radio blackout, S radiation), the GOES X-ray
+flare level and the proton flux; a strip under the PDUs-per-hour chart gives Kp
+for each 3 hours, with a mark where a flare reached M class. They explain most
+quiet evenings: storms lower the highest usable frequency, flares black out the
+sunlit side from the lowest frequencies up, proton events close polar paths
+(Barrow). `observatory/spacewx.py` fetches NOAA's public files every 5 minutes
+from the rollup's run, keeps the newest in `archive/spacewx.json` and each
+reading in `archive/spacewx-YYYYMMDD.jsonl` (in the database as `spacewx` and
+`kp3h`); the first reading fills in NOAA's last 7 days of Kp. Nothing about the
+station is sent. Without the internet the line is left out; `HFDL_SPACEWX=off`
+in the settings turns it off.
 
 **The receiver's position** (`--station LAT,LON`) draws its paths and the
 distances to stations. With none given, the dashboard asks iridium-observatory

@@ -43,6 +43,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import spacewx  # noqa: E402
 import systable  # noqa: E402
 
 SCHEMA_VERSION = 1
@@ -132,6 +133,11 @@ def init_db(con):
             rx_err INTEGER, tx_tot INTEGER, spdus_ok INTEGER, spdus_missed INTEGER,
             search_cnt INTEGER, disabled_s INTEGER, cause TEXT);
         CREATE INDEX IF NOT EXISTS perf_stats_t ON perf_stats(t);
+        -- space weather (spacewx.py): each reading, and NOAA's Kp for each 3 hours
+        CREATE TABLE IF NOT EXISTS spacewx (
+            t INTEGER PRIMARY KEY, kp REAL, xray REAL, xray_max6h REAL, protons REAL,
+            r INTEGER, s INTEGER, g INTEGER);
+        CREATE TABLE IF NOT EXISTS kp3h (t INTEGER PRIMARY KEY, kp REAL);
         """)
     con.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
 
@@ -272,6 +278,17 @@ class Ingest:
                          {"noise_sum": float(db), "noise_n": 1})
                 except (TypeError, ValueError):
                     pass
+
+    def spacewx(self, s):
+        """A reading from spacewx.py. NOAA revises the 3-hourly Kp, so the newest value wins."""
+        t = int(s["t"])
+        noaa = s.get("noaa") or {}
+        self.con.execute("INSERT OR REPLACE INTO spacewx VALUES (?,?,?,?,?,?,?,?)",
+                         (t, s.get("kp"), s.get("xray"), s.get("xray_max6h"), s.get("protons"),
+                          noaa.get("R"), noaa.get("S"), noaa.get("G")))
+        for kt, kp in s.get("kp3") or []:
+            self.con.execute("INSERT INTO kp3h VALUES (?,?) ON CONFLICT(t) DO UPDATE SET kp = excluded.kp",
+                             (int(kt), float(kp)))
 
     def add_listen(self, t0, t1, chans):
         while t0 < t1:
@@ -487,6 +504,8 @@ def ingest_file(con, ing, path, verbose=False):
                 n += 1
             elif "receiver" in d:
                 ing.receiver(d["receiver"])
+            elif "spacewx" in d:
+                ing.spacewx(d["spacewx"])
         except BAD_RECORD as e:
             con.execute("ROLLBACK TO rec")
             print("rollup: %s: passed over a record (%s: %s): %s" % (
@@ -527,8 +546,15 @@ def main():
     ap.add_argument("--db", default=os.path.join(here, "observatory.db"))
     ap.add_argument("--system-table", default=None)
     ap.add_argument("--verbose", "-v", action="store_true")
+    ap.add_argument("--no-spacewx", action="store_true", help="don't fetch NOAA space weather "
+                    "(HFDL_SPACEWX=off in the settings does the same)")
     a = ap.parse_args()
     t0 = time.time()
+    if not a.no_spacewx:
+        try:
+            spacewx.refresh(a.archive)      # at most every 5 min; its line is folded in just below
+        except Exception as e:  # noqa: the counts matter more than the weather
+            print("spacewx: %s: %s" % (type(e).__name__, e), file=sys.stderr)
     n = rollup(a.archive, a.db, a.verbose, a.system_table)
     if a.verbose or n:
         print("rollup: %d PDUs in %.1f s" % (n, time.time() - t0))

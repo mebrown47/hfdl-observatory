@@ -9,6 +9,7 @@ OVERVIEW = ui.page("Overview", "/", r"""
 <div class="controls" style="margin-bottom:14px"><span class="dimtxt" style="font-size:12px">window</span>
   <span class="controls" id="win"></span></div>
 <div class="cards" id="cards"></div>
+<div class="panel" id="swxpanel" style="display:none;padding:9px 14px"><div id="swx"></div></div>
 <div class="grid">
   <div>
     <div class="panel"><h2>Ground stations and aircraft <span class="hint" id="maphint"></span></h2>
@@ -20,7 +21,8 @@ OVERVIEW = ui.page("Overview", "/", r"""
         <span><i style="background:#e3b341"></i>solar grayline</span></div>
       <div id="map"></div><div class="note" id="mapnote"></div></div>
     <div class="panel"><h2>PDUs per hour, by band <span class="hint">decoded, CRC good</span></h2>
-      <div class="legend" id="bandlegend"></div><div id="perhour"></div></div>
+      <div class="legend" id="bandlegend"></div><div id="perhour"></div>
+      <div id="kpstrip"></div><div class="note" id="kpnote" style="display:none"></div></div>
   </div>
   <div>
     <div class="panel"><h2>Receiver <span class="hint" id="rxage"></span></h2>
@@ -106,6 +108,49 @@ function drawMap(){
     d.positions.length+" aircraft positions"+(rx?"":" · set --station LAT,LON to draw this receiver and its paths");
 }
 onMap(drawMap);
+// ---- space weather (NOAA SWPC, through spacewx.py): a line of levels, and Kp under the chart
+const KP_COL=k=>k>=5?"#f85149":k>=4?"var(--warn)":"var(--good)";
+function swxChip(text,level,title){
+  const col=level>=3?"#f85149":level>=1?"var(--warn)":"";
+  return '<span class="chip" title="'+esc(title||"")+'"'+(col?' style="color:'+col+';border-color:'+col+'"':"")+'>'+text+'</span>';}
+function drawSpaceWx(sw,rows){
+  const n=sw.now,panel=document.getElementById("swxpanel");
+  if(!n){panel.style.display="none";}
+  else{panel.style.display="";
+    const sc=(k,txt)=>swxChip(k+n[k],n[k]>=3?3:n[k],txt);
+    let h='<span class="dimtxt" style="font-size:12px;margin-right:6px">space weather</span>';
+    if(n.kp!=null)h+=swxChip("Kp "+n.kp.toFixed(1)+" "+n.kp_word,n.kp>=5?3:n.kp>=4?1:0,
+      "planetary K index (0-9), the newest 3-hour value or the minute estimate if higher"+
+      (n.kp_minute!=null?" (minute estimate "+n.kp_minute.toFixed(2)+")":"")+": 5 and up is a geomagnetic storm");
+    h+=sc("G","geomagnetic storm (0-5): the highest usable frequency falls, high-latitude paths first")+
+       sc("R","radio blackout (0-5): flares black out HF on the sunlit side, lowest frequencies first")+
+       sc("S","solar radiation storm (0-5): polar paths close");
+    if(n.flare)h+=swxChip("X-ray "+n.flare+(n.flare_max6h&&n.flare_max6h!==n.flare?" (6 h max "+n.flare_max6h+")":""),
+      n.R?Math.min(3,n.R):0,"GOES 0.1-0.8 nm flux: A and B quiet, C small, M and X flares");
+    if(n.protons!=null)h+=swxChip("protons "+(n.protons<10?n.protons.toFixed(1):fmt(Math.round(n.protons)))+" pfu",
+      n.S?Math.min(3,n.S):0,"GOES >=10 MeV protons; 10 pfu and up is a radiation storm");
+    const stale=n.age>1800;
+    h+='<span class="dimtxt" style="font-size:11.5px;margin-left:6px'+(stale?';color:var(--warn)':'')+'">NOAA SWPC, '+
+      ago(n.t)+(n.errors?" · some feeds failed":"")+'</span>';
+    document.getElementById("swx").innerHTML=h;}
+  // Kp for each hour of the chart, from the 3-hour value that covers it; a mark where a flare reached M
+  const host=document.getElementById("kpstrip"),note=document.getElementById("kpnote"),kp=sw.kp3h||[];
+  if(!kp.length||!rows.length){host.innerHTML="";note.style.display="none";return;}
+  const flare={};(sw.xray_hour||[]).forEach(([h,x])=>flare[h]=x);
+  const W=Math.max(300,host.clientWidth||900),H=44,padL=44,padT=4,ih=H-padT-2,iw=W-padL-6;
+  host.innerHTML="";const s=el("svg",{viewBox:"0 0 "+W+" "+H,width:W,height:H});host.appendChild(s);
+  s.appendChild(el("text",{x:padL-6,y:padT+ih/2+4,"text-anchor":"end",class:"ax"},"Kp"));
+  [5,9].forEach(v=>{const y=padT+ih-ih*v/9;s.appendChild(el("line",{x1:padL,y1:y,x2:W,y2:y,class:"gl"}));});
+  const bw=iw/rows.length,bar=Math.max(1,bw*0.82);let shown=0;
+  rows.forEach((r,i)=>{const e=kp.filter(([t])=>t<=r.h&&r.h<t+3*3600).pop();if(!e)return;shown++;
+    const v=e[1],hh=Math.max(1.5,ih*v/9),x=padL+i*bw+(bw-bar)/2;
+    const rc=el("rect",{x:x,y:padT+ih-hh,width:bar,height:hh,fill:KP_COL(v),"fill-opacity":.75});
+    rc.appendChild(el("title",null,r.label+" · Kp "+v.toFixed(2)));s.appendChild(rc);
+    const fx=flare[r.h];if(fx&&fx>=1e-5){const m=el("rect",{x:x,y:padT,width:bar,height:3,fill:fx>=1e-4?"#f85149":"var(--warn)"});
+      m.appendChild(el("title",null,r.label+" · flare "+(fx>=1e-4?"X"+(fx/1e-4).toFixed(1):"M"+(fx/1e-5).toFixed(1))+" (6 h max)"));s.appendChild(m);}});
+  note.style.display="";note.textContent=shown?"Kp each 3 hours (NOAA): green quiet, amber active (4), red storm (5+); "+
+    "a bar on top marks an M or X flare":"no Kp recorded for this window yet";
+}
 function render(d){
   DATA=d;const t=d.totals,good=t.pdus-t.errs;
   document.getElementById("cards").innerHTML=
@@ -121,8 +166,9 @@ function render(d){
   document.getElementById("bandlegend").innerHTML=bands.map(b=>'<span><i style="background:'+(BAND_COLORS[b]||"#888")+'"></i>'+b+' MHz</span>').join("");
   const byDay=d.hours>48;const rows=[];
   for(let h=Math.floor((d.now-d.hours*3600)/3600)*3600;h<=d.now;h+=3600){
-    const r=d.series.find(x=>x.hour===h);rows.push({label:ymdhm(h),tick:byDay?dayLabel(h):hourLabel(h),vals:r?r.bands:{}});}
+    const r=d.series.find(x=>x.hour===h);rows.push({h:h,label:ymdhm(h),tick:byDay?dayLabel(h):hourLabel(h),vals:r?r.bands:{}});}
   stackedBars(document.getElementById("perhour"),rows,bands,BAND_COLORS);
+  drawSpaceWx(d.spacewx||{},rows);
   // receiver
   const rx=d.receiver,rxh=document.getElementById("rx"),rxctl=document.getElementById("rxctl");
   if(RX_TARGET&&rx){

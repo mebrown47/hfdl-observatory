@@ -15,6 +15,7 @@ import re
 import sqlite3
 import time
 
+import spacewx
 import systable
 
 EARTH_KM = 6371.0
@@ -177,6 +178,24 @@ def live(archive, table, n=40):
     return out
 
 
+def space_weather(con, archive, t0):
+    """The newest reading (archive/spacewx.json), and Kp and flares over the window."""
+    now = spacewx.describe(spacewx.read_latest(archive)) if archive else None
+    if now and all(now.get(k) is None for k in ("kp", "xray", "noaa")):
+        now = None
+    if now:
+        now["age"] = int(time.time()) - int(now.get("t") or 0)
+    try:
+        kp = con.execute("SELECT t, kp FROM kp3h WHERE t >= ? ORDER BY t", (t0 - 3 * 3600,)).fetchall()
+        flares = con.execute("SELECT t / 3600 * 3600 AS h, MAX(COALESCE(xray_max6h, xray)) FROM spacewx "
+                             "WHERE t >= ? GROUP BY h", (t0,)).fetchall()
+    except sqlite3.OperationalError:
+        kp, flares = [], []
+    return {"now": now, "kp3h": [[t, k] for t, k in kp],
+            # the 6-hour maximum, so an hour can show a flare that peaked before it
+            "xray_hour": [[h, x] for h, x in flares if x]}
+
+
 # ------------------------------------------------------------ overview
 def overview(db, archive, table, hours, station):
     hours = clamp_int(hours, 1, 24 * 400, 24)
@@ -197,6 +216,7 @@ def overview(db, archive, table, hours, station):
         pos = q("SELECT p.key, p.flight, p.lat, p.lon, p.gs, p.t, p.src, a.reg FROM positions p "
                 "LEFT JOIN aircraft a ON a.key = p.key WHERE p.t >= ? ORDER BY p.t", t0)
         last_rollup = q("SELECT value FROM meta WHERE key='rollup'")
+        swx = space_weather(con, archive, t0)
         try:
             noise_rows = q("SELECT freq, SUM(noise_sum)/SUM(noise_n) FROM channel_noise "
                            "WHERE hour >= ? AND noise_n > 0 GROUP BY freq", t0)
@@ -266,7 +286,7 @@ def overview(db, archive, table, hours, station):
             "positions": sorted(latest.values(), key=lambda x: -x["t"])[:600],
             "receiver": receiver_status(archive), "available_bands": avail, "live": live(archive, table),
             "rollup": int(last_rollup[0][0]) if last_rollup else None,
-            "systable_version": table["version"]}
+            "systable_version": table["version"], "spacewx": swx}
 
 
 # ------------------------------------------------------------ propagation

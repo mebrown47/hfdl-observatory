@@ -45,6 +45,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import spacewx  # noqa: E402
 import systable  # noqa: E402
+import wspr  # noqa: E402
 
 SCHEMA_VERSION = 1
 SNR_MIN, SNR_MAX = -10, 30      # dB, histogram range (1 dB bins, clamped)
@@ -138,6 +139,9 @@ def init_db(con):
             t INTEGER PRIMARY KEY, kp REAL, xray REAL, xray_max6h REAL, protons REAL,
             r INTEGER, s INTEGER, g INTEGER);
         CREATE TABLE IF NOT EXISTS kp3h (t INTEGER PRIMARY KEY, kp REAL);
+        -- WSPR (wspr.py): paths of 1000 km or more in each amateur band, each fetch
+        CREATE TABLE IF NOT EXISTS wspr_band (
+            t INTEGER, band INTEGER, paths INTEGER, cells INTEGER, snr REAL, PRIMARY KEY (t, band));
         """)
     con.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
 
@@ -289,6 +293,11 @@ class Ingest:
         for kt, kp in s.get("kp3") or []:
             self.con.execute("INSERT INTO kp3h VALUES (?,?) ON CONFLICT(t) DO UPDATE SET kp = excluded.kp",
                              (int(kt), float(kp)))
+
+    def wspr(self, w):
+        for b, s in (w.get("bands") or {}).items():
+            self.con.execute("INSERT OR REPLACE INTO wspr_band VALUES (?,?,?,?,?)",
+                             (int(w["t"]), int(b), s.get("paths"), s.get("cells"), s.get("snr")))
 
     def add_listen(self, t0, t1, chans):
         while t0 < t1:
@@ -506,6 +515,8 @@ def ingest_file(con, ing, path, verbose=False):
                 ing.receiver(d["receiver"])
             elif "spacewx" in d:
                 ing.spacewx(d["spacewx"])
+            elif "wspr" in d:
+                ing.wspr(d["wspr"])
         except BAD_RECORD as e:
             con.execute("ROLLBACK TO rec")
             print("rollup: %s: passed over a record (%s: %s): %s" % (
@@ -548,13 +559,17 @@ def main():
     ap.add_argument("--verbose", "-v", action="store_true")
     ap.add_argument("--no-spacewx", action="store_true", help="don't fetch NOAA space weather "
                     "(HFDL_SPACEWX=off in the settings does the same)")
+    ap.add_argument("--no-wspr", action="store_true", help="don't fetch WSPR activity from wspr.live "
+                    "(HFDL_WSPR=off in the settings does the same)")
     a = ap.parse_args()
     t0 = time.time()
-    if not a.no_spacewx:
-        try:
-            spacewx.refresh(a.archive)      # at most every 5 min; its line is folded in just below
-        except Exception as e:  # noqa: the counts matter more than the weather
-            print("spacewx: %s: %s" % (type(e).__name__, e), file=sys.stderr)
+    # outside data, each at most every few minutes; their lines are folded in just below
+    for name, mod, off in (("spacewx", spacewx, a.no_spacewx), ("wspr", wspr, a.no_wspr)):
+        if not off:
+            try:
+                mod.refresh(a.archive)
+            except Exception as e:  # noqa: the counts matter more than these
+                print("%s: %s: %s" % (name, type(e).__name__, e), file=sys.stderr)
     n = rollup(a.archive, a.db, a.verbose, a.system_table)
     if a.verbose or n:
         print("rollup: %d PDUs in %.1f s" % (n, time.time() - t0))

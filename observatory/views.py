@@ -18,7 +18,9 @@ OVERVIEW = ui.page("Overview", "/", r"""
         <span><i style="background:#5a6878"></i>not heard</span>
         <span><i style="background:#e6edf3;border-radius:50%"></i>aircraft position</span>
         <span><i style="background:#f778ba;transform:rotate(45deg)"></i>this receiver</span>
-        <span><i style="background:#e3b341"></i>solar grayline</span></div>
+        <span><i style="background:#e3b341"></i>solar grayline</span>
+        <label id="wsprlbl" style="display:none;cursor:pointer" title="WSPR beacon paths of 1000 km or more, from wspr.live, each counted at its midpoint (roughly where it was reflected): where on the globe the amateur band nearest this receiver's band is open now">
+          <input type="checkbox" id="wsprtog" style="vertical-align:middle;margin:0 3px 0 0"><i style="background:#39c5cf"></i><span id="wsprname">WSPR</span></label></div>
       <div id="map"></div><div class="note" id="mapnote"></div></div>
     <div class="panel"><h2>PDUs per hour, by band <span class="hint">decoded, CRC good</span></h2>
       <div class="legend" id="bandlegend"></div><div id="perhour"></div>
@@ -76,6 +78,30 @@ document.getElementById("rxband").onchange=e=>{
   if(b)setBand("manual",b);
 };
 const KIND_COLORS={squitter:"#4aa8ff",acars:"#3fb950",position:"#e3b341",logon:"#a371f7",lpdu:"#8b98a5",damaged:"#f85149"};
+// ---- WSPR underneath: paths counted at their midpoints, in cells, shaded by how many
+let WSPR_ON=localStorage.getItem("hfdl.wspr")!=="off";
+document.getElementById("wsprtog").checked=WSPR_ON;
+document.getElementById("wsprtog").onchange=e=>{WSPR_ON=e.target.checked;
+  localStorage.setItem("hfdl.wspr",WSPR_ON?"on":"off");drawMap();};
+function drawWspr(m,w){
+  const lbl=document.getElementById("wsprlbl");
+  if(!w||!w.cells){lbl.style.display="none";return;}
+  lbl.style.display="";
+  document.getElementById("wsprname").textContent="WSPR "+w.name+", last "+w.window_min+" min"+
+    (w.age>2400?" ("+ago(w.t)+")":"");
+  if(!WSPR_ON||!w.cells.length)return;
+  const max=Math.max(...w.cells.map(c=>c[2])),lmax=Math.log(max+1),half=w.cell/2;
+  const g=el("g",{"clip-path":"url(#clip"+(m.s.parentNode.id||"m")+")","pointer-events":"none"});
+  // a few opacity steps, one path each, so thousands of cells stay cheap to draw
+  const steps=[.05,.09,.14,.2,.27],d=steps.map(()=>"");
+  for(const [la,lo,n] of w.cells){const i=Math.min(steps.length-1,Math.floor(steps.length*Math.log(n+1)/(lmax||1)*.999));
+    const [x0,y0]=m.P(la+half,lo-half),[x1,y1]=m.P(la-half,lo+half);
+    if(x1<x0)continue;      // a cell split by the frame's edge
+    d[i]+="M"+x0.toFixed(1)+" "+y0.toFixed(1)+"H"+x1.toFixed(1)+"V"+y1.toFixed(1)+"H"+x0.toFixed(1)+"Z";}
+  steps.forEach((o,i)=>{if(d[i])g.appendChild(el("path",{d:d[i],fill:"#39c5cf","fill-opacity":o}));});
+  // under everything else that is drawn on the map: just after the outlines
+  const after=m.s.querySelector("g[clip-path]");m.s.insertBefore(g,after?after.nextSibling:null);
+}
 function drawMap(){
   if(!DATA)return;const d=DATA,host=document.getElementById("map");
   const st=d.stations.filter(s=>s.lat!=null),rx=d.station;
@@ -83,6 +109,7 @@ function drawMap(){
   const pts=(heard.length?heard:st).map(s=>[s.lat,s.lon]).concat(d.positions.map(p=>[p.lat,p.lon]));
   if(rx)pts.push([rx.lat,rx.lon]);
   const m=worldMap(host,frame(pts,60),{maxH:520});
+  drawWspr(m,d.wspr);
   drawGrayline(m,d.now);
   const byId={};st.forEach(s=>byId[s.id]=s);
   // receiver -> stations heard: the HF paths this receiver measured

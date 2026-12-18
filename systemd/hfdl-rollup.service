@@ -3,7 +3,7 @@ Description=HFDL Observatory: fold the archive into the database
 
 [Service]
 Type=oneshot
-# HFDL_SPACEWX=off there stops the NOAA space-weather fetches
+# HFDL_SPACEWX=off and HFDL_WSPR=off there stop the NOAA and wspr.live fetches
 EnvironmentFile=-%h/.config/hfdl-observatory.env
 TimeoutStartSec=5min
 ExecStart=/usr/bin/python3 @DIR@/observatory/rollup.py --archive @DIR@/archive --db @DIR@/observatory/observatory.db

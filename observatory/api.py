@@ -17,6 +17,7 @@ import time
 
 import spacewx
 import systable
+import wspr
 
 EARTH_KM = 6371.0
 # An hour counts as listened to on a channel with this much time on it: every
@@ -286,7 +287,8 @@ def overview(db, archive, table, hours, station):
             "positions": sorted(latest.values(), key=lambda x: -x["t"])[:600],
             "receiver": receiver_status(archive), "available_bands": avail, "live": live(archive, table),
             "rollup": int(last_rollup[0][0]) if last_rollup else None,
-            "systable_version": table["version"], "spacewx": swx}
+            "systable_version": table["version"], "spacewx": swx,
+            "wspr": wspr.layer(archive, (receiver_status(archive) or {}).get("band"))}
 
 
 # ------------------------------------------------------------ propagation

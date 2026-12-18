@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 import api  # noqa: E402
 import basestation  # noqa: E402
 import spacewx  # noqa: E402
+import wspr  # noqa: E402
 import rollup  # noqa: E402
 import systable  # noqa: E402
 import hfdl_receiver  # noqa: E402
@@ -731,6 +732,64 @@ class SpaceWeather(unittest.TestCase):
                 os.environ.pop("HFDL_SPACEWX", None)
             else:
                 os.environ["HFDL_SPACEWX"] = old
+            shutil.rmtree(d)
+
+
+class WsprLayer(unittest.TestCase):
+    """wspr.py on a canned wspr.live answer: nothing here goes to the internet."""
+    ANSWER = {"data": [[10, 41, -73, 12, -18.0], [10, 43, -71, 3, -22.0], [14, 51, 1, 5, -15.0], [7, 1, 1, 2, -20.0]]}
+
+    def test_band_pairs(self):
+        self.assertEqual({b: wspr.wspr_band(b) for b in (2, 3, 4, 5, 6, 8, 10, 11, 13, 15, 17, 21)},
+                         {2: 3, 3: 3, 4: 5, 5: 5, 6: 7, 8: 10, 10: 10, 11: 10, 13: 14, 15: 14, 17: 18, 21: 21})
+
+    def test_query_sends_nothing_about_the_station(self):
+        self.assertNotIn("lat >", wspr.QUERY.replace("rx_lat", "").replace("tx_lat", ""))
+        self.assertIn("band IN (3,5,7,10,14,18,21)", wspr.QUERY)
+
+    def test_fetch_layer_and_rollup(self):
+        d = tempfile.mkdtemp()
+        try:
+            archive, db = os.path.join(d, "archive"), os.path.join(d, "o.db")
+            self.assertTrue(wspr.refresh(archive, fetch=lambda: self.ANSWER, now=1797554000))
+            self.assertFalse(wspr.refresh(archive, fetch=lambda: self.ANSWER, now=1797554300))    # 10 min apart
+            lay = wspr.layer(archive, 8)
+            self.assertEqual((lay["band"], lay["name"], lay["cells"]), (10, "30 m", [[41, -73, 12, -18.0], [43, -71, 3, -22.0]]))
+            self.assertIsNone(wspr.layer(archive, None))
+            rollup.rollup(archive, db)
+            con = sqlite3.connect(db)
+            self.assertEqual(con.execute("SELECT band, paths, cells, snr FROM wspr_band WHERE paths > 0 ORDER BY band").fetchall(),
+                             [(7, 2, 1, -20.0), (10, 15, 2, -18.8), (14, 5, 1, -15.0)])
+            con.close()
+            with open(os.path.join(archive, "receiver.json"), "w") as f:
+                json.dump({"band": 13, "written": int(time.time())}, f)
+            ov = api.overview(db, archive, systable.parse(None), 24, None)
+            self.assertEqual((ov["wspr"]["band"], ov["wspr"]["cells"]), (14, [[51, 1, 5, -15.0]]))
+        finally:
+            shutil.rmtree(d)
+
+    def test_offline_keeps_the_last_grid(self):
+        d = tempfile.mkdtemp()
+        old = os.environ.get("HFDL_WSPR")
+        try:
+            import contextlib
+            import io
+
+            def down():
+                raise OSError("network is unreachable")
+            self.assertTrue(wspr.refresh(d, fetch=lambda: self.ANSWER, now=1797554000))
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(wspr.refresh(d, fetch=down, now=1797555000))
+            lay = wspr.layer(d, 10)
+            self.assertEqual(len(lay["cells"]), 2)
+            self.assertIn("unreachable", lay["error"])
+            os.environ["HFDL_WSPR"] = "off"
+            self.assertFalse(wspr.refresh(d, fetch=lambda: self.ANSWER, now=1797560000))
+        finally:
+            if old is None:
+                os.environ.pop("HFDL_WSPR", None)
+            else:
+                os.environ["HFDL_WSPR"] = old
             shutil.rmtree(d)
 
 
